@@ -37,10 +37,29 @@ GUI, no engine runtime, and no chat server yet — those ship with later
 milestones, each gated on the previous one. Source for this exact build is the
 tag attached to this release.
 
+### Troubleshooting (v0.1.1)
+
+**v0.1.1 fixes the most common one:** double-clicking the exe used to print the
+help text into a console window that closed immediately — it looked like a
+crash. The window now stays open (press Enter to close), and any fatal error
+prints `forge-bridge crashed (…): …` with the stack instead of vanishing.
+Scripted runs (pipes, CI) are unaffected. `FORGE_NO_PAUSE=1` disables the wait.
+
+If it still fails on your machine, run it **from a terminal** so the output
+persists, and check these:
+
+| symptom | cause | fix |
+|---|---|---|
+| "Windows protected your PC" dialog | the binary is unsigned (SmartScreen reputation) | More info → Run anyway. The source is the tag on this release; rebuild with the workflow if you prefer. |
+| `vcruntime140.dll` / `0xc0000135` / "unable to start correctly" | missing Visual C++ x64 runtime | install the "Microsoft Visual C++ 2015–2022 Redistributable (x64)" |
+| antivirus quarantines the file | unsigned single-file executables trip heuristic scanners | restore/allowlist it; the exe makes no network calls except `verify`/`inspect` against lmarena.ai |
+| help prints but `selftest` fails | corrupted download | re-download; compare `SHA256SUMS.txt` with `certutil -hashfile <file> SHA256` |
+| anything else | — | run `.\forge-bridge-win64-v0.1.1.exe selftest` in a terminal and keep the exact output |
+
 ### Verify your download
 
 ```
-certutil -hashfile forge-bridge-win64-v0.1.0.exe SHA256
+certutil -hashfile forge-bridge-win64-v0.1.1.exe SHA256
 ```
 
 Compare against `SHA256SUMS.txt`.

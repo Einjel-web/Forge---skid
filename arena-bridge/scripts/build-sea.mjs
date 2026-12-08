@@ -54,6 +54,34 @@ const pwPkgText = readFileSync(pwPkgPath, 'utf8');
 const pwBrowsersText = readFileSync(join(pwRoot, 'browsers.json'), 'utf8');
 
 const BANNER = String.raw`"use strict";
+// Crash guard, registered before anything else can throw: a fatal error must
+// print an observable message instead of a console window that flashes and
+// disappears (double-click / Explorer launches). Pauses only on an interactive
+// console; scripted runs (pipes, CI) exit immediately. FORGE_NO_PAUSE=1 opts out.
+var __forge_fatal = function (code) {
+  try {
+    if (!process.env.FORGE_NO_PAUSE && process.stdin && process.stdin.isTTY && process.stdout && process.stdout.isTTY) {
+      process.stdout.write("\nPress Enter to exit...");
+      var __forge_rl = require("readline").createInterface({ input: process.stdin });
+      __forge_rl.once("line", function () { process.exit(code); });
+      return;
+    }
+  } catch (e) {}
+  process.exit(code);
+};
+process.on("uncaughtException", function (e) {
+  console.error("forge-bridge crashed (uncaught): " + ((e && e.stack) || e));
+  __forge_fatal(1);
+});
+process.on("unhandledRejection", function (e) {
+  console.error("forge-bridge crashed (unhandled rejection): " + ((e && e.stack) || e));
+  __forge_fatal(1);
+});
+globalThis.__forgeCrashGuard = true;
+// Diagnostic hook: FORGE_TEST_CRASH=1 exercises the guard end-to-end.
+if (process.env.FORGE_TEST_CRASH) {
+  setTimeout(function () { throw new Error("forge-bridge test crash (FORGE_TEST_CRASH=1)"); }, 10);
+}
 var __forge_orig_require = require;
 var __forge_require_mod = require("module");
 var __forge_require_path = require("path");

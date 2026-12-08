@@ -53,9 +53,9 @@ and attaches it to a GitHub Release:
 - Asset: `forge-bridge-win64-<tag>.exe` (+ `SHA256SUMS.txt`)
 
 ```powershell
-.\forge-bridge-win64-v0.1.0.exe --help
-.\forge-bridge-win64-v0.1.0.exe selftest     # pure-logic tests, no browser
-.\forge-bridge-win64-v0.1.0.exe verify       # the M0 gate (opens Chrome)
+.\forge-bridge-win64-v0.1.1.exe --help
+.\forge-bridge-win64-v0.1.1.exe selftest     # pure-logic tests, no browser
+.\forge-bridge-win64-v0.1.1.exe verify       # the M0 gate (opens Chrome)
 ```
 
 The exe embeds the bridge as it existed at the tag. Inside a source checkout it

@@ -10,7 +10,44 @@
  * with a later milestone; nothing here pretends otherwise.
  */
 
+import { createInterface } from 'node:readline';
 import { VERSION } from './version';
+
+/**
+ * Exit with `code` — but on an interactive console, show the message first and
+ * wait for Enter so a double-clicked window never flashes away with the only
+ * copy of the error. Pipes and CI (stdin/stdout not TTY) exit immediately.
+ */
+function pauseThenExit(code: number): Promise<never> {
+  const canPause =
+    !process.env.FORGE_NO_PAUSE && process.stdin.isTTY === true && process.stdout.isTTY === true;
+  if (canPause) {
+    console.log('\nPress Enter to exit...');
+    const rl = createInterface({ input: process.stdin });
+    rl.once('line', () => {
+      rl.close();
+      process.exit(code);
+    });
+    return new Promise(() => undefined); // resolves only via process.exit above
+  }
+  process.exit(code);
+  return new Promise(() => undefined);
+}
+
+// Crash guard for tsx/source runs (the SEA banner installs its own first and
+// sets this flag, so the packaged exe never doubles up).
+const crashGuardFlag = globalThis as typeof globalThis & { __forgeCrashGuard?: boolean };
+if (!crashGuardFlag.__forgeCrashGuard) {
+  crashGuardFlag.__forgeCrashGuard = true;
+  process.on('uncaughtException', (e) => {
+    console.error(`forge-bridge crashed (uncaught): ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+    void pauseThenExit(1);
+  });
+  process.on('unhandledRejection', (e) => {
+    console.error(`forge-bridge crashed (unhandled rejection): ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+    void pauseThenExit(1);
+  });
+}
 
 function help(): void {
   console.log(`forge-bridge v${VERSION} — FORGE arena-bridge (milestone M0)
@@ -34,6 +71,10 @@ async function run(): Promise<number> {
   const cmd = process.argv[2];
   switch (cmd) {
     case undefined:
+      // Double-click / bare invocation: show help and keep the window open.
+      help();
+      await pauseThenExit(0);
+      return 0;
     case '-h':
     case '--help':
       help();
@@ -66,7 +107,7 @@ async function run(): Promise<number> {
 
 run()
   .then((code) => process.exit(code))
-  .catch((e) => {
+  .catch(async (e) => {
     console.error(`forge-bridge failed: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
-    process.exit(1);
+    await pauseThenExit(1);
   });
