@@ -6,7 +6,7 @@ import {
   CommandGroup as CmdkGroup,
   CommandItem as CmdkItem,
 } from 'cmdk';
-import { api, type DoctorCheck } from '../lib/api';
+import { api, shell, type DoctorCheck, type RuntimeStatus } from '../lib/api';
 import { useApp } from '../lib/store';
 
 /* ------------------------------------------------------------------ overlay */
@@ -134,6 +134,15 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
   const toastMsg = useApp((s) => s.toastMsg);
   const [calibrating, setCalibrating] = useState(false);
   const [doctor, setDoctor] = useState<DoctorCheck[] | null>(null);
+  const [rt, setRt] = useState<RuntimeStatus | null>(null);
+  useEffect(() => {
+    if (!open) return;
+    let alive = true;
+    const tick = () => void api.runtimeStatus().then((r) => { if (alive) setRt(r); }).catch(() => {});
+    tick();
+    const id = setInterval(tick, 3000);
+    return () => { alive = false; clearInterval(id); };
+  }, [open]);
   if (!open) return null;
   const calibrate = async () => {
     setCalibrating(true);
@@ -178,6 +187,30 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
           <dt className="text-zinc-500">sessions</dt>
           <dd className="font-mono text-zinc-300">{health?.sessions ?? '—'}</dd>
         </div>
+        <div className="flex justify-between gap-4">
+          <dt className="text-zinc-500">runtime process</dt>
+          <dd className="font-mono text-zinc-300">
+            {rt == null
+              ? 'querying…'
+              : rt.health_ok
+                ? `healthy · pid ${rt.pid ?? '?'}`
+                : rt.spawned
+                  ? 'starting…'
+                  : `DOWN · ${rt.error ?? 'unknown error'}`}
+          </dd>
+        </div>
+        {rt?.error && (
+          <div className="rounded-lg border border-red-500/30 bg-red-500/10 p-2 text-[11px] text-red-300">
+            Startup error: {rt.error}
+            <div className="mt-1 text-red-400/80">Runtime log: {rt.log_path ?? '—'}</div>
+          </div>
+        )}
+        {rt?.log_path && !rt.error && (
+          <div className="flex justify-between gap-4">
+            <dt className="text-zinc-500">runtime log</dt>
+            <dd className="break-all font-mono text-[11px] text-zinc-400">{rt.log_path}</dd>
+          </div>
+        )}
       </dl>
       <div className="mt-4 flex flex-wrap gap-2">
         <button
@@ -202,6 +235,13 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
         >
           Raw diagnostics
         </a>
+        <button
+          onClick={() => void shell.invoke('open_log')}
+          className="rounded-lg bg-zinc-800 px-3 py-1.5 text-sm text-zinc-200 hover:bg-zinc-700"
+          title="Open the data folder (runtime.log, sessions, state)"
+        >
+          Open logs folder
+        </button>
       </div>
       {doctor && (
         <ul className="mt-3 space-y-1 font-mono text-[11px]">

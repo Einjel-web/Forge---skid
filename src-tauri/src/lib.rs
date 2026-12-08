@@ -1,18 +1,33 @@
 //! FORGE desktop shell (§7): frameless window, window controls via Tauri
 //! commands, spawns `forge-runtime` (which manages the bridge child and
-//! serves the UI). Exits cleanly: killing the runtime takes the bridge and
-//! Chrome with it — sessions are on disk, nothing is lost (§6.6).
+//! serves the UI).
+//!
+//! Startup contract (user-facing reliability):
+//! - NO console windows ever (CREATE_NO_WINDOW) — output goes to a log file.
+//! - The window is not allowed to paint until the runtime answers /health.
+//! - If anything fails, the window shows an explicit error page with the
+//!   reason and the log path — never a blank window, never a silent error.
 
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use tauri::{Manager, WebviewWindow};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const RUNTIME_PORT: u16 = 20141;
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(12);
 
 pub struct RuntimeState {
     child: Mutex<Option<Child>>,
     spawn_error: Mutex<Option<String>>,
+    startup_error: Mutex<Option<String>>,
     pid: Mutex<Option<u32>>,
+    log_path: Mutex<Option<String>>,
+    health_ok: Mutex<bool>,
 }
 
 impl Default for RuntimeState {
@@ -20,7 +35,10 @@ impl Default for RuntimeState {
         Self {
             child: Mutex::new(None),
             spawn_error: Mutex::new(None),
+            startup_error: Mutex::new(None),
             pid: Mutex::new(None),
+            log_path: Mutex::new(None),
+            health_ok: Mutex::new(false),
         }
     }
 }
@@ -32,46 +50,193 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// Spawn `forge-runtime` with an explicit workspace (user Documents, never
-/// Program Files) and the packaged UI directory.
-fn spawn_runtime(app: &tauri::AppHandle, state: &RuntimeState) -> Result<(), String> {
-    let res = app.path().resource_dir().map_err(|e| e.to_string())?;
+fn data_dir() -> PathBuf {
+    std::env::var("FORGE_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::env::var("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .or_else(|_| std::env::var("HOME").map(PathBuf::from))
+                .map(|base| base.join(".forge"))
+                .unwrap_or_else(|_| home_dir().join(".forge"))
+        })
+}
+
+/// Never show a console for children we spawn from the GUI process.
+fn no_console(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
+/// Locate the packaged runtime: `resources/app/` (v1.0.1 layout), then the
+/// flat legacy layout, then beside the current exe (dev builds).
+fn runtime_exe(res: &PathBuf) -> Result<PathBuf, String> {
     let exe_name = if cfg!(windows) {
         "forge-runtime.exe"
     } else {
         "forge-runtime"
     };
-    let packaged = res.join(exe_name);
-    let exe = if packaged.exists() {
-        packaged
-    } else {
-        // dev (`cargo tauri dev`): the runtime lives in the workspace target dir
-        std::env::current_exe().map_err(|e| e.to_string())?
-    };
+    let candidates = [
+        res.join("app").join(exe_name),
+        res.join(exe_name),
+        std::env::current_exe()
+            .map(|p| p.with_file_name(exe_name))
+            .unwrap_or_default(),
+    ];
+    candidates
+        .into_iter()
+        .find(|p| p.exists())
+        .ok_or_else(|| {
+            format!(
+                "forge-runtime not found (looked in {}); the install is incomplete — reinstall FORGE",
+                res.join("app").join(exe_name).display()
+            )
+        })
+}
+
+/// Poll /health until the runtime answers — the window must not paint first.
+fn wait_for_health(port: u16, timeout: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    let mut last_err = String::from("no attempt yet");
+    loop {
+        match TcpStream::connect(("127.0.0.1", port)) {
+            Ok(mut s) => {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = s.write_all(
+                    format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                );
+                let mut buf = String::new();
+                let _ = s.read_to_string(&mut buf);
+                if buf.contains("forge-runtime") {
+                    return Ok(());
+                }
+                last_err = format!("port {} answered but not the FORGE runtime", port);
+            }
+            Err(e) => last_err = format!("connect 127.0.0.1:{port}: {e}"),
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "the runtime did not answer /health within {}s ({last_err})",
+                timeout.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Spawn `forge-runtime` with an explicit workspace, a log file for all of
+/// its output, and the packaged UI directory.
+fn spawn_runtime(app: &tauri::AppHandle, state: &RuntimeState) -> Result<(), String> {
+    let res = app.path().resource_dir().map_err(|e| e.to_string())?;
+    let exe = runtime_exe(&res)?;
 
     let workspace = home_dir().join("Documents").join("Forge");
     let _ = std::fs::create_dir_all(&workspace);
 
+    let data = data_dir();
+    let _ = std::fs::create_dir_all(&data);
+    let log = data.join("runtime.log");
+    let log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)
+        .map_err(|e| format!("cannot open log {}: {e}", log.display()))?;
+    let log_err = log_file
+        .try_clone()
+        .map_err(|e| format!("cannot clone log handle: {e}"))?;
+
     let mut cmd = Command::new(&exe);
     cmd.current_dir(&workspace)
         .env("FORGE_WORKSPACE", &workspace)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .stdin(Stdio::null());
-    // Packaged UI sits beside the runtime; dev falls back to repo ui/dist
-    // (runtime's own discovery).
-    for candidate in ["ui-dist", "ui"] {
+        .env("FORGE_DATA_DIR", &data)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err));
+    no_console(&mut cmd);
+
+    // Packaged UI sits at resources/ui (v1.0.1 layout); dev builds fall back
+    // to the runtime's own repo-relative discovery.
+    for candidate in ["ui", "ui-dist"] {
         let p = res.join(candidate);
         if p.join("index.html").exists() {
             cmd.env("FORGE_UI_DIR", &p);
             break;
         }
     }
-    let mut child = cmd.spawn().map_err(|e| format!("spawn {exe:?}: {e}"))?;
+
+    let mut child = cmd.spawn().map_err(|e| format!("spawn {}: {e}", exe.display()))?;
     let pid = child.id();
     *state.child.lock().unwrap() = Some(child);
     *state.pid.lock().unwrap() = Some(pid);
+    *state.log_path.lock().unwrap() = Some(log.display().to_string());
     Ok(())
+}
+
+fn percent_encode(data: &str) -> String {
+    let mut out = String::with_capacity(data.len() * 2);
+    for b in data.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
+                out.push(b as char)
+            }
+            b' ' => out.push_str("%20"),
+            b'\n' => out.push_str("%0A"),
+            b'\r' => {}
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// The window's failure surface: reason + log path, never blank.
+fn error_page_html(title: &str, detail: &str, log: &str) -> String {
+    let esc = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    };
+    format!(
+        r#"<!doctype html><html><head><meta charset="utf-8"><title>FORGE</title>
+<style>body{{background:#09090b;color:#e4e4e7;font-family:Segoe UI,system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}}main{{max-width:560px;padding:32px}}h1{{font-size:20px;color:#f87171}}p,li{{font-size:13px;line-height:1.6;color:#a1a1aa}}code{{background:#18181b;padding:2px 6px;border-radius:4px;font-size:12px}}.t{{color:#f87171;font-weight:600}}</style></head>
+<body><main>
+<h1>FORGE could not start</h1>
+<p class="t">{title}</p>
+<p>{detail}</p>
+<ul>
+<li>Full log: <code>{log}</code></li>
+<li>Reinstalling the setup exe fixes incomplete installs.</li>
+<li>If an antivirus quarantined a file, restore it — nothing here phones home.</li>
+</ul>
+</main></body></html>"#,
+        title = esc(title),
+        detail = esc(detail),
+        log = esc(log),
+    )
+}
+
+fn show_startup_error(app: &tauri::AppHandle, state: &RuntimeState, title: &str, detail: &str) {
+    let log = state
+        .log_path
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_else(|| data_dir().join("runtime.log").display().to_string());
+    let html = error_page_html(title, detail, &log);
+    let url = format!("data:text/html;charset=utf-8,{}", percent_encode(&html));
+    if let Ok(parsed) = tauri::Url::parse(&url) {
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.navigate(parsed);
+        }
+    }
 }
 
 #[tauri::command]
@@ -79,7 +244,14 @@ fn runtime_status(state: tauri::State<'_, RuntimeState>) -> serde_json::Value {
     serde_json::json!({
         "spawned": state.pid.lock().map(|p| p.is_some()).unwrap_or(false),
         "pid": state.pid.lock().ok().and_then(|p| *p),
-        "error": state.spawn_error.lock().ok().and_then(|e| e.clone()),
+        "error": state
+            .spawn_error
+            .lock()
+            .ok()
+            .and_then(|e| e.clone())
+            .or_else(|| state.startup_error.lock().ok().and_then(|e| e.clone())),
+        "log_path": state.log_path.lock().ok().and_then(|p| p.clone()),
+        "health_ok": state.health_ok.lock().map(|h| *h).unwrap_or(false),
     })
 }
 
@@ -90,13 +262,16 @@ fn open_external(url: String) -> Result<(), String> {
         return Err(format!("refusing to open non-http(s) url: {url}"));
     }
     #[cfg(windows)]
-    let status = std::process::Command::new("cmd")
-        .args(["/C", "start", "", &url])
-        .status();
+    let status = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "start", "", &url]);
+        no_console(&mut c);
+        c.status()
+    };
     #[cfg(target_os = "macos")]
-    let status = std::process::Command::new("open").arg(&url).status();
+    let status = Command::new("open").arg(&url).status();
     #[cfg(all(unix, not(target_os = "macos")))]
-    let status = std::process::Command::new("xdg-open").arg(&url).status();
+    let status = Command::new("xdg-open").arg(&url).status();
     status
         .map_err(|e| e.to_string())?
         .success()
@@ -142,11 +317,57 @@ pub fn run() {
         .setup(|app| {
             let handle = app.handle().clone();
             let state = app.state::<RuntimeState>();
-            if let Err(e) = spawn_runtime(&handle, &state) {
+
+            // 1. Spawn (all output → runtime.log, no console window).
+            let spawn_result = spawn_runtime(&handle, &state);
+            if let Err(e) = &spawn_result {
                 *state.spawn_error.lock().unwrap() = Some(e.clone());
                 eprintln!("forge-desktop: failed to start runtime: {e}");
             }
+
+            // 2. Block until the runtime answers — the window must never
+            //    paint a connection-refused page when things are fine, and
+            //    must show the real reason when they are not.
+            if spawn_result.is_ok() {
+                match wait_for_health(RUNTIME_PORT, HEALTH_TIMEOUT) {
+                    Ok(()) => {
+                        *state.health_ok.lock().unwrap() = true;
+                    }
+                    Err(e) => {
+                        *state.startup_error.lock().unwrap() = Some(e.clone());
+                        show_startup_error(
+                            &handle,
+                            &state,
+                            "the local runtime is not responding",
+                            &e,
+                        );
+                    }
+                }
+            } else if let Some(e) = state.spawn_error.lock().ok().and_then(|g| g.clone()) {
+                show_startup_error(&handle, &state, "could not launch the runtime", &e);
+            }
             Ok(())
+        })
+        .on_run_event(|app, event| {
+            // Safety net: if the main window came up after setup and startup
+            // failed, make sure it lands on the error page, not on a dead URL.
+            if let tauri::RunEvent::Ready = event {
+                let state = app.state::<RuntimeState>();
+                let failed = state
+                    .spawn_error
+                    .lock()
+                    .ok()
+                    .and_then(|e| e.clone())
+                    .or_else(|| state.startup_error.lock().ok().and_then(|e| e.clone()));
+                if let Some(e) = failed {
+                    let title = if state.spawn_error.lock().map(|g| g.is_some()).unwrap_or(false) {
+                        "could not launch the runtime"
+                    } else {
+                        "the local runtime is not responding"
+                    };
+                    show_startup_error(&app.clone(), &state, title, &e);
+                }
+            }
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {
@@ -154,11 +375,7 @@ pub fn run() {
                 // bridge child on shutdown; Chrome follows the bridge.
                 let handle = window.app_handle().clone();
                 let state = handle.state::<RuntimeState>();
-                let child = state
-                    .child
-                    .lock()
-                    .ok()
-                    .and_then(|mut slot| slot.take());
+                let child = state.child.lock().ok().and_then(|mut slot| slot.take());
                 if let Some(mut child) = child {
                     let _ = child.kill();
                 }

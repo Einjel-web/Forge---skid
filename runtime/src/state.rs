@@ -252,10 +252,12 @@ fn term_and_kill(pid: u32) {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         let _ = std::process::Command::new("taskkill")
             .args(["/PID", &pid.to_string()])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
             .status();
     }
     #[cfg(not(any(unix, windows)))]
@@ -345,6 +347,9 @@ async fn spawn_bridge(state: &Arc<AppState>) {
     command.kill_on_drop(true);
     command.stdout(std::process::Stdio::null());
     command.stderr(std::process::Stdio::null());
+    // Windows: never flash a console window for the bridge (user-facing app).
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
     #[cfg(unix)]
     unsafe {
         command.pre_exec(|| {

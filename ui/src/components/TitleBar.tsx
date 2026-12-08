@@ -1,5 +1,35 @@
-import { shell } from '../lib/api';
+import { useEffect, useState } from 'react';
+import { api, shell } from '../lib/api';
 import { useApp } from '../lib/store';
+
+/** Live runtime process indicator — visible proof the hands (:20141) are alive. */
+function RuntimeChip() {
+  const [s, setS] = useState<{ health_ok?: boolean | null; spawned?: boolean; pid?: number | null; error?: string | null; log_path?: string | null } | null>(null);
+  useEffect(() => {
+    let alive = true;
+    const tick = () =>
+      void api.runtimeStatus().then((r) => { if (alive) setS(r); }).catch(() => { if (alive) setS({ spawned: false, error: 'unreachable' }); });
+    tick();
+    const id = setInterval(tick, 5000);
+    return () => { alive = false; clearInterval(id); };
+  }, []);
+  const tone = !s ? 'bg-zinc-800 text-zinc-500'
+    : s.health_ok ? 'bg-emerald-500/10 text-emerald-400'
+    : s.spawned ? 'bg-amber-500/10 text-amber-400'
+    : 'bg-red-500/15 text-red-400';
+  const label = !s ? 'runtime …'
+    : s.health_ok ? `runtime ok${s.pid ? ` · ${s.pid}` : ''}`
+    : s.spawned ? 'runtime starting…'
+    : `runtime ${s.error ?? 'down'}`;
+  return (
+    <span
+      className={`rounded px-1.5 py-0.5 ${tone}`}
+      title={`Runtime process status (updates every 5s). Log: ${s?.log_path ?? '—'} · click-free indicator — full detail in Settings`}
+    >
+      {label}
+    </span>
+  );
+}
 
 /** Frameless title bar (§7.1): drag region + window controls via Tauri. */
 export default function TitleBar() {
@@ -14,6 +44,7 @@ export default function TitleBar() {
       <div className="flex items-center gap-3 text-[11px] text-zinc-500">
         <span className="font-semibold tracking-wide text-zinc-300">FORGE</span>
         <span className="hidden sm:inline">plans in your LMArena account · acts on this machine</span>
+        <RuntimeChip />
         {bridge && (
           <span
             className={`rounded px-1.5 py-0.5 ${

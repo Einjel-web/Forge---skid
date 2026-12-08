@@ -88,8 +88,17 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
+export type RuntimeStatus = {
+  spawned: boolean;
+  pid?: number | null;
+  error?: string | null;
+  log_path?: string | null;
+  health_ok?: boolean | null;
+};
+
 export const api = {
   health: () => request<Health>('/health'),
+  runtimeStatus: () => request<RuntimeStatus>('/runtime_status'),
   sessions: () => request<{ sessions: SessionSummary[] }>('/sessions'),
   session: (id: string) => request<SessionFull>(`/sessions/${id}`),
   create: (body: { title?: string; task?: string; mode?: string; workspace?: string }) =>

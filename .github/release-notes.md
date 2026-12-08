@@ -1,60 +1,35 @@
-# FORGE v1.0.0 — the full desktop app
+# FORGE v1.0.1 — launch reliability & one-artifact release
 
-LMArena decides, FORGE writes. This release is the complete build: planner
-bridge, local runtime engine, and the desktop shell — assembled end to end by
-CI with every gate green.
+**The v1.0.0 window showed a dead connection (`ERR_CONNECTION_REFUSED`) with no explanation. v1.0.1 fixes the launch path so the app either comes up healthy or tells you exactly why, in the window itself.**
 
-## What's in the box
+## What went wrong in v1.0.0
 
-| Artifact | What it is |
-| --- | --- |
-| `FORGE-Setup-v1.0.0.exe` | NSIS installer (per-user) — installs the desktop app |
-| `FORGE-portable-v1.0.0.zip` | Portable folder: `forge.exe`, `forge-runtime.exe`, `forge-bridge.exe`, `ui/`, README |
-| `forge-bridge-win64-v1.0.0.exe` | Standalone bridge only (for terminal workflows) |
-| `SHA256SUMS.txt` | Hashes for every artifact |
+- The window navigated to `127.0.0.1:20141` immediately — before the runtime was ready — so the embedded browser showed a hard connection-refused page that could never recover.
+- Spawn/crash errors were written to hidden stderr: zero feedback, ever.
+- A console subprocess appeared with no output (useless, confusing).
+- Nothing guaranteed the runtime binaries were actually present next to the installed app.
 
-## What it does
+## What v1.0.1 does
 
-- **Planner** — `forge-bridge.exe` drives your own LMArena chat session with
-  Playwright. One grammar, one queue, one throttle; replies are parsed
-  strictly (`tool` fence or `DONE:`), with a repair budget before pausing.
-- **Runtime** — `forge-runtime.exe` is the local server on
-  `127.0.0.1:20141`: the turn loop, 14 tools, permission gate (four modes +
-  a never-bypassed catastrophic blocklist), transactional file edits
-  (match-once → checkpoint → atomic write → SHA-256 verify), session logs,
-  diagnostics ring, `doctor`.
-- **Desktop app** — `forge.exe` (Tauri) opens the interface at
-  `http://127.0.0.1:20141/ui`: transcript with live streaming, permission
-  modal with diffs, command palette (Ctrl+K), Esc to pause, settings with
-  **Calibrate** (fills selectors from your live DOM — no messages sent) and
-  Diagnostics.
-- **Browser mode** — the same UI runs from any browser at
-  `http://127.0.0.1:20141/ui` without installing anything.
+- **Health-gated startup**: the app spawns the runtime, waits (up to 12s) for a real `/health` answer, and only then loads the UI. No more racing the runtime.
+- **Visible failure, in the window**: if the runtime can't start, you get a diagnostic page with the exact reason, the data-directory path, and `runtime.log`'s location — plus the same detail in Settings → Runtime.
+- **`runtime.log`**: every spawn attempt, exit code, and error is written to `runtime.log` in the FORGE data folder (title bar → Settings → *Open logs folder*).
+- **Live status chips**: the title bar now shows `runtime ok · pid N` / `runtime starting…` / `runtime <error>` next to the bridge chip — nothing is silent.
+- **No stray consoles**: every child process (runtime, bridge, tool commands, taskkill) is spawned with `CREATE_NO_WINDOW`.
+- **Self-contained binaries**: release builds use the static CRT — a missing Visual C++ redistributable can no longer silently kill the runtime.
+- **One artifact**: the release contains exactly one installer — `FORGE-Setup-<version>.exe` (runtime + bridge + UI inside) plus `SHA256SUMS.txt`. No more portable-zip/standalone-exe confusion.
 
-## First run
+## If it still fails to start
 
-1. Install Chrome and log into LMArena once in the FORGE Chrome window.
-2. Start `forge.exe` (or run `forge-runtime.exe` and open `/ui`).
-3. Settings → **Calibrate selectors** — reads your live page, saves them.
-4. New task → approve the first edit when the modal appears.
+The window itself will show the reason and the log path. Send:
 
-## Honest limitations
+1. The text from the diagnostic page, and
+2. `%LOCALAPPDATA%\.forge\runtime.log`
 
-- Live LMArena verification runs on your machine (this build cannot be
-  exercised against the site from CI); `forge doctor` and the diagnostics
-  ring show every failure.
-- WebFetch is HTTP-only in this build; WebSearch reports "no backend"
-  explicitly rather than pretending.
-- Agent Mode is refused with an exact error until a live probe proves the
-  affordance exists.
-- No stealth, no webdriver masking, no CAPTCHA solving — automation may be
-  against LMArena's terms; your account, your call. See the README risk
-  note.
+## Upgrade
 
-## Verify your download
+Uninstall v1.0.0 (optional) → run `FORGE-Setup-v1.0.1.exe` → launch from the Start menu / desktop shortcut.
 
-```text
-certutil -hashfile FORGE-Setup-v1.0.0.exe SHA256
-```
+### SHA-256
 
-Compare with `SHA256SUMS.txt` from this release.
+Checksums ship in `SHA256SUMS.txt` on this release. Verify with `Get-FileHash <file> -Algorithm SHA256` (PowerShell) or `sha256sum` (Git Bash).

@@ -25,10 +25,12 @@ fn shell_and_args(command: &str) -> (String, Vec<String>) {
 pub fn kill_tree(pid: u32) {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         let _ = std::process::Command::new("taskkill")
             .args(["/F", "/T", "/PID", &pid.to_string()])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
             .status();
     }
     #[cfg(unix)]
@@ -65,6 +67,9 @@ pub async fn run(command: &str, timeout_secs: u64, cwd: &Path) -> BashOutcome {
             Ok(())
         });
     }
+    // Windows: tool output is piped — never flash a console per command.
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,

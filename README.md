@@ -32,8 +32,9 @@ requires a reinstall.** Every failure produces an observable state and a recover
 
 ## Status
 
-**v1.0.0 released — the full desktop app** (operator directive compressed the
-milestone order: everything ships in one CI-built release, every gate green).
+**v1.0.1 — the full desktop app with a launch path that cannot fail silently**
+(v1.0.0 shipped the whole system; v1.0.1 fixes its launch: health-gated startup,
+in-window diagnostics, `runtime.log`, live status chips, one installer).
 
 | Milestone | State |
 |---|---|
@@ -48,23 +49,20 @@ milestone order: everything ships in one CI-built release, every gate green).
 `BENCHMARK.md` is written by the verify gate with measured values only — it does not
 exist until the first green run on your machine.
 
-## Releases — full app (v1.0.0+)
+## Releases — one installer, everything inside (v1.0.1+)
 
 Every `v*` tag builds the **whole app** on CI (gates → bridge SEA → runtime
 release build → Tauri NSIS → smoke of `/health` + `/ui` + doctor → package):
 
-- **Download:** https://github.com/Einjel-web/Forge---skid/releases/tag/v1.0.0
-- `FORGE-Setup-v1.0.0.exe` — NSIS installer (per-user)
-- `FORGE-portable-v1.0.0.zip` — portable folder (app + runtime + bridge + UI)
-- `forge-bridge-win64-v1.0.0.exe` — standalone bridge for terminal use
+- **Download:** https://github.com/Einjel-web/Forge---skid/releases/tag/v1.0.1
+- `FORGE-Setup-v1.0.1.exe` — **the only thing to download**: runtime, bridge,
+  and UI are all inside; it installs one app (no extra exes to figure out)
 - `SHA256SUMS.txt` — verify what you downloaded
 
-```powershell
-# terminal-only use of the bridge:
-.\forge-bridge-win64-v1.0.0.exe --help
-.\forge-bridge-win64-v1.0.0.exe selftest    # pure-logic tests, no browser
-.\forge-bridge-win64-v1.0.0.exe serve       # bridge on 127.0.0.1:20140
-```
+v1.0.1 launch behavior: the app waits for the runtime's `/health` before
+loading the UI; if anything fails you get a diagnostic page with the reason
+and the `runtime.log` path (Settings → *Open logs folder*), and the title bar
+always shows live `runtime` + `bridge` status chips — nothing fails silently.
 
 First run of the app: log into LMArena in the Chrome window FORGE opens →
 Settings → **Calibrate selectors** → New task. `forge doctor` (or Settings →

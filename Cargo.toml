@@ -3,6 +3,11 @@ resolver = "2"
 members = ["runtime", "src-tauri"]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 license = "MIT"
+
+# Ship self-contained Windows binaries: a missing VC redist must never be
+# able to silently kill the runtime (v1.0.0 field report).
+[profile.release]
+rustflags = ["-C", "target-feature=+crt-static"]

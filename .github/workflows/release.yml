@@ -39,40 +39,33 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'bridge selftest smoke failed' }
       - name: Runtime release build (forge-runtime.exe + forge.exe)
         run: cargo build --release --manifest-path runtime/Cargo.toml --bins
-      - name: Stage portable bundle + Tauri resources
+      - name: Stage app resources (app/ + ui/ layout — one visible exe after install)
         shell: bash
         run: |
           set -euo pipefail
-          STAGE=dist-stage
-          rm -rf "$STAGE"
-          mkdir -p "$STAGE/ui/dist"
-          # Workspace target dir lives at the repo root (Cargo workspace).
-          cp target/release/forge-runtime.exe "$STAGE/"
-          cp target/release/forge.exe "$STAGE/"
-          cp arena-bridge/dist/forge-bridge.exe "$STAGE/"
-          cp -r ui/dist/. "$STAGE/ui/dist/"
-          printf 'FORGE %s\n\nThis folder is a portable install:\n  forge.exe              desktop app (spawns the runtime)\n  forge-runtime.exe      local server on 127.0.0.1:20141 (serves /ui)\n  forge-bridge.exe       LMArena bridge on 127.0.0.1:20140\n  ui/                    built interface\n\nRun forge.exe, or open http://127.0.0.1:20141/ui in a browser.\nNothing phones home; sessions live in your data directory.\n' "${GITHUB_REF_NAME}" > "$STAGE/README.txt"
-          # Overwrite the placeholder resources tauri-build validates at compile.
-          cp "$STAGE/forge-runtime.exe" src-tauri/forge-runtime.exe
-          cp "$STAGE/forge-bridge.exe" src-tauri/forge-bridge.exe
-          rm -rf src-tauri/ui-dist
-          mkdir -p src-tauri/ui-dist
+          rm -rf src-tauri/app src-tauri/ui-dist
+          mkdir -p src-tauri/app src-tauri/ui-dist
+          cp target/release/forge-runtime.exe src-tauri/app/
+          cp arena-bridge/dist/forge-bridge.exe src-tauri/app/
           cp -r ui/dist/. src-tauri/ui-dist/
-          ls -la "$STAGE" src-tauri/*.exe
+          # The placeholders committed for cargo check are replaced by real binaries.
+          cp src-tauri/app/forge-runtime.exe src-tauri/forge-runtime.exe
+          cp src-tauri/app/forge-bridge.exe src-tauri/forge-bridge.exe
+          ls -la src-tauri/app src-tauri/ui-dist | head -20
       - name: Tauri build (NSIS installer)
         run: pnpm exec tauri build
-      - name: Smoke — runtime /health + /ui + bridge exe on this machine
+      - name: Smoke — runtime /health + /ui + doctor + bridge exe
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          & .\dist-stage\forge-bridge.exe version | Out-Host
+          & .\src-tauri\app\forge-bridge.exe version | Out-Host
           if ($LASTEXITCODE -ne 0) { throw 'bridge exe smoke failed' }
           $env:FORGE_BRIDGE_EXTERNAL = '1'
           $env:FORGE_WORKSPACE = Join-Path $PWD 'smoke-ws'
-          $env:FORGE_UI_DIR = Join-Path $PWD 'dist-stage\ui\dist'
+          $env:FORGE_UI_DIR = Join-Path $PWD 'src-tauri\ui-dist'
           $env:FORGE_DATA_DIR = Join-Path $PWD 'smoke-data'
           New-Item -ItemType Directory -Force -Path $env:FORGE_WORKSPACE | Out-Null
-          $proc = Start-Process -FilePath '.\dist-stage\forge-runtime.exe' -PassThru -WindowStyle Hidden
+          $proc = Start-Process -FilePath '.\src-tauri\app\forge-runtime.exe' -PassThru -WindowStyle Hidden
           $ok = $false
           for ($i = 0; $i -lt 30; $i++) {
             Start-Sleep -Milliseconds 500
@@ -97,7 +90,7 @@ jobs:
           }
           Write-Host "smoke ok: health + ui + doctor (doctor status: $($doc.status))"
           Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-      - name: Package artifacts (setup + portable zip + bridge + checksums)
+      - name: Package artifacts (the setup exe + checksums — nothing else)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -106,9 +99,6 @@ jobs:
           $nsis = Get-ChildItem 'target\release\bundle\nsis\*.exe' | Select-Object -First 1
           if (-not $nsis) { throw 'NSIS bundle missing' }
           Copy-Item $nsis.FullName "dist\FORGE-Setup-$tag.exe" -Force
-          if (Test-Path 'dist\FORGE-portable.zip') { Remove-Item 'dist\FORGE-portable.zip' }
-          Compress-Archive -Path 'dist-stage\*' -DestinationPath "dist\FORGE-portable-$tag.zip" -Force
-          Copy-Item 'dist-stage\forge-bridge.exe' "dist\forge-bridge-win64-$tag.exe" -Force
           Get-ChildItem dist | ForEach-Object {
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
             '{0}  {1}' -f $hash, $_.Name
