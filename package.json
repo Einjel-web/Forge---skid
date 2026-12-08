@@ -1,0 +1,15 @@
+{
+  "name": "forge",
+  "private": true,
+  "version": "0.0.1",
+  "description": "FORGE — LMArena decides, FORGE writes.",
+  "scripts": {
+    "verify": "npm --prefix arena-bridge run verify --",
+    "inspect": "npm --prefix arena-bridge run inspect --",
+    "test": "npm --prefix arena-bridge run test --",
+    "typecheck": "npm --prefix arena-bridge run typecheck --",
+    "lint:forbidden": "node ci/grep-forbidden.mjs",
+    "lint:size": "node ci/bundle-size.mjs",
+    "ci": "npm run lint:forbidden && npm run typecheck && npm run test && npm run lint:size"
+  }
+}

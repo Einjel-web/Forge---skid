@@ -1,0 +1,26 @@
+{
+  "name": "arena-bridge",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "Playwright bridge into lmarena.ai — text-in/text-out planner for FORGE.",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "verify": "tsx scripts/verify.ts",
+    "inspect": "tsx scripts/inspect.ts",
+    "test": "tsx scripts/selftest.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "hono": "^4.6.0",
+    "playwright": "^1.49.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0"
+  }
+}

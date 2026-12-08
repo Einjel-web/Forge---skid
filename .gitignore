@@ -1,0 +1,8 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.diagnostics/
+.forge/
+.forge-checkpoints/
+*.log
+.DS_Store
