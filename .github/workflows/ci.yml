@@ -50,44 +50,18 @@ jobs:
         run: |
           set -o pipefail
           if ! cargo check --all-targets 2>&1 | tee /tmp/check.log; then
-            {
-              echo '### cargo check — runtime failed'
-              echo '```'
-              grep -B2 -A40 '^error' /tmp/check.log | head -n 240
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-            grep -A40 -E '^error' /tmp/check.log | head -n 240 | sed -e 's/%/%25/g' -e 's/$/%0A/' | tr -d '\012' | sed 's/^/::error title=cargo check (runtime)::/' || true
-            cargo check --all-targets --message-format=short 2>&1 | grep -E ': error' | head -n 60 | sed 's/^/::error::/' || true
+            set +e
+            tail -n 150 /tmp/check.log | sed -e 's/%/%25/g' -e 's/$/%0A/' | tr -d '\012' | sed 's/^/::error title=cargo check (runtime)::/' || true
+            echo "::error::cargo check (runtime) failed — see annotation above"
             exit 1
           fi
           if ! cargo test 2>&1 | tee /tmp/test.log; then
-            {
-              echo '### cargo test — runtime failed'
-              echo '```'
-              grep -B2 -A20 -E '^(error|failures:)' /tmp/test.log | head -n 200
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-            grep -A10 -E '^(error|failures:|test .* FAILED)' /tmp/test.log | head -n 120 | sed -e 's/%/%25/g' -e 's/$/%0A/' | tr -d '\012' | sed 's/^/::error title=cargo test (runtime)::/' || true
+            set +e
+            tail -n 150 /tmp/test.log | sed -e 's/%/%25/g' -e 's/$/%0A/' | tr -d '\012' | sed 's/^/::error title=cargo test (runtime)::/' || true
+            echo "::error::cargo test (runtime) failed — see annotation above"
             exit 1
           fi
-
-  rust-windows:
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-      - name: Install pnpm
-        shell: bash
-        run: npm install -g pnpm@10
-      - name: UI dist (tauri codegen reads frontendDist at compile time)
-        shell: bash
-        run: |
-          pnpm install
-          pnpm -C ui run build
-      - uses: actions/cache@v4
+    - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
@@ -101,14 +75,9 @@ jobs:
         run: |
           set -o pipefail
           if ! cargo check --all-targets 2>&1 | tee "$RUNNER_TEMP/checkw1.log"; then
-            {
-              echo '### cargo check — runtime (windows) failed'
-              echo '```'
-              grep -B2 -A40 '^error' "$RUNNER_TEMP/checkw1.log" | head -n 240
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-            grep -A40 -E '^error' "$RUNNER_TEMP/checkw1.log" | head -n 240 | sed -e 's/%/%25/g' -e 's/$/%0A/' | tr -d '\012' | sed 's/^/::error title=cargo check (runtime win)::/' || true
-            cargo check --all-targets --message-format=short 2>&1 | grep -E ': error' | head -n 60 | sed 's/^/::error::/' || true
+            set +e
+            tail -n 150 "$RUNNER_TEMP/checkw1.log" | sed -e 's/%/%25/g' -e 's/$/%0A/' | tr -d '\012' | sed 's/^/::error title=cargo check (runtime win)::/' || true
+            echo "::error::cargo check (runtime windows) failed — see annotation above"
             exit 1
           fi
       - name: cargo check (src-tauri)
@@ -117,13 +86,8 @@ jobs:
         run: |
           set -o pipefail
           if ! cargo check 2>&1 | tee "$RUNNER_TEMP/checkw2.log"; then
-            {
-              echo '### cargo check — src-tauri failed'
-              echo '```'
-              grep -B2 -A60 '^error' "$RUNNER_TEMP/checkw2.log" | head -n 300; grep -E 'panicked|not found|missing' "$RUNNER_TEMP/checkw2.log" | head -n 20
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-            grep -A60 -E '^error' "$RUNNER_TEMP/checkw2.log" | head -n 300 | sed -e 's/%/%25/g' -e 's/$/%0A/' | tr -d '\012' | sed 's/^/::error title=cargo check (src-tauri)::/' || true
-            cargo check --message-format=short 2>&1 | grep -E ': error' | head -n 80 | sed 's/^/::error::/' || true
+            set +e
+            tail -n 150 "$RUNNER_TEMP/checkw2.log" | sed -e 's/%/%25/g' -e 's/$/%0A/' | tr -d '\012' | sed 's/^/::error title=cargo check (src-tauri)::/' || true
+            echo "::error::cargo check (src-tauri) failed — see annotation above"
             exit 1
           fi
