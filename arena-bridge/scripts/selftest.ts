@@ -32,6 +32,10 @@ import {
   type SelectorMap,
 } from '../src/selectors';
 import { VERSION } from '../src/version';
+import { KNOWN_TOOLS, parseReply } from '../src/tool_parse';
+import { REPAIR_PROMPT, foldBrief, renderPrompt, BRIEF_MARKER } from '../src/prompt';
+import { Throttle } from '../src/throttle';
+import { SerialQueue } from '../src/queue';
 
 let passed = 0;
 let failed = 0;
@@ -157,6 +161,93 @@ export async function runSelftest(): Promise<number> {
   } else {
     check('version.ts present in bundle', VERSION.length > 0);
   }
+
+  // ------------------------------------------------------------- reply grammar
+  section('reply grammar (§4.4)');
+  const callOk = parseReply('```tool\n{"tool":"Read","input":{"file_path":"a.txt"}}\n```');
+  check('single clean tool fence parses', callOk.kind === 'call' && callOk.tool === 'Read');
+  const doneOk = parseReply('DONE: the answer is 42');
+  check('DONE: one-liner parses', doneOk.kind === 'done' && doneOk.text.includes('42'));
+  const doneBlock = parseReply('Reasoning first.\nDONE:\nfinal text');
+  check('DONE: on its own line parses', doneBlock.kind === 'done' && doneBlock.text.includes('final text'));
+  check(
+    'prose around a fence is invalid',
+    parseReply('Sure!\n```tool\n{"tool":"LS","input":{}}\n```').kind === 'invalid',
+  );
+  check(
+    'two fences are invalid',
+    parseReply('```tool\n{"tool":"LS","input":{}}\n```\n```tool\n{"tool":"LS","input":{}}\n```').kind === 'invalid',
+  );
+  check(
+    'bare prose without DONE is invalid',
+    parseReply('just chatting').kind === 'invalid',
+  );
+  const badJson = parseReply('```tool\n{not json}\n```');
+  check('bad JSON is invalid with a reason', badJson.kind === 'invalid' && badJson.reason.includes('JSON'));
+  const unknown = parseReply('```tool\n{"tool":"LaunchRockets","input":{}}\n```');
+  check('unknown tool is invalid', unknown.kind === 'invalid' && unknown.reason.includes('LaunchRockets'));
+  check('KNOWN_TOOLS has the 14 tools', KNOWN_TOOLS.size === 14);
+  check('repair prompt is non-empty prose', REPAIR_PROMPT.length > 80 && !REPAIR_PROMPT.includes('TODO'));
+
+  // ------------------------------------------------------------ prompt folding
+  section('prompt protocol (§4.4)');
+  const msgs = [
+    { role: 'user' as const, content: 'do the task' },
+    { role: 'assistant' as const, content: '```tool\n{"tool":"LS","input":{}}\n```' },
+    { role: 'tool' as const, content: 'RESULT c1 LS ok — a.txt', tool: 'LS' },
+    { role: 'user' as const, content: 'RESULT c1 LS ok — a.txt' },
+  ];
+  const folded = foldBrief(msgs, '/ws');
+  check('brief lands on the first user message', folded[0].content.includes(BRIEF_MARKER));
+  const twice = foldBrief(folded, '/ws');
+  check('fold is idempotent (marker guards)', twice[0].content === folded[0].content);
+  const delta = renderPrompt(msgs, { workspace: '/ws', alreadySent: 2, purpose: 'chat' });
+  check('cursor sends only fresh messages', delta.includes('RESULT c1') && !delta.includes('do the task'));
+  const full = renderPrompt(msgs, { workspace: '/ws', alreadySent: 0, purpose: 'chat' });
+  check('first send carries the brief + full transcript', full.includes(BRIEF_MARKER) && full.includes('do the task'));
+  const compact = renderPrompt(msgs, { workspace: '/ws', alreadySent: 3, purpose: 'compaction' });
+  check('compaction prompt includes the instruction', compact.includes('Summarize the conversation'));
+
+  // ----------------------------------------------------------------- throttle
+  section('throttle (§6.6)');
+  let clock = 1_000_000;
+  const th = new Throttle(() => clock);
+  check('starts unblocked', !th.isBlocked());
+  th.observe429(30);
+  check('blocked after 429 with retry_after', th.isBlocked() && th.retryAfterSecs() === 30);
+  clock += 30_000;
+  check('unblocks when the window passes', !th.isBlocked());
+  th.observeSuccess(); // a real retry succeeded before the next 429
+  th.observe429(60);
+  th.observe429(5);
+  check('failures accumulate and window extends', th.consecutiveFailures === 2 && th.retryAfterSecs() === 5);
+  th.observeSuccess();
+  check('success resets the window and counter', !th.isBlocked() && th.consecutiveFailures === 0);
+
+  // -------------------------------------------------------------------- queue
+  section('single-flight queue (§4.3)');
+  const q = new SerialQueue();
+  const order: number[] = [];
+  const job = (n: number, ms: number) =>
+    q.run(async () => {
+      await new Promise((r) => setTimeout(r, ms));
+      order.push(n);
+      return n;
+    });
+  const results = await Promise.all([job(1, 30), job(2, 10), job(3, 0)]);
+  check('jobs run strictly in FIFO order', order.join(',') === '1,2,3', order.join(','));
+  check('results pass through per job', results.join(',') === '1,2,3');
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  const blocker = q.run(() => gate);
+  const after = q.run(async () => 'behind');
+  check('queue depth visible while busy', q.pending >= 1);
+  release();
+  await blocker;
+  check('a waiting job runs after release', (await after) === 'behind');
+  check('queue drains to zero', q.pending === 0);
 
   // ------------------------------------------------------------------ summary
   console.log(`\nselftest: ${passed} passed, ${failed} failed`);

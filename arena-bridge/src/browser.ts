@@ -61,6 +61,46 @@ function channel(): string {
   return process.env.FORGE_BRIDGE_CHANNEL?.trim() || 'chrome';
 }
 
+/**
+ * Is a Chrome-family executable present on this machine? Pure filesystem /
+ * PATH probe — never launches anything, so diagnostics stay cheap (§9).
+ */
+export function probeChromePresence(): { discovered: boolean; path: string | null; channel: string } {
+  const explicit = process.env.FORGE_CHROME_PATH?.trim();
+  if (explicit && existsSync(explicit)) {
+    return { discovered: true, path: explicit, channel: channel() };
+  }
+  const plat = platform();
+  const candidates: string[] = [];
+  if (plat === 'win32') {
+    const roots = [
+      process.env['PROGRAMFILES'] ?? '',
+      process.env['PROGRAMFILES(X86)'] ?? '',
+      process.env['LOCALAPPDATA'] ?? '',
+    ].filter(Boolean);
+    for (const r of roots) {
+      candidates.push(join(r, 'Google', 'Chrome', 'Application', 'chrome.exe'));
+      candidates.push(join(r, 'Google', 'Chrome Beta', 'Application', 'chrome.exe'));
+      candidates.push(join(r, 'Chromium', 'Application', 'chrome.exe'));
+    }
+  } else if (plat === 'darwin') {
+    candidates.push('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
+    candidates.push('/Applications/Chromium.app/Contents/MacOS/Chromium');
+  } else {
+    candidates.push(
+      '/usr/bin/google-chrome',
+      '/usr/bin/google-chrome-stable',
+      '/usr/bin/chromium',
+      '/usr/bin/chromium-browser',
+      '/opt/google/chrome/chrome',
+    );
+  }
+  for (const c of candidates) {
+    if (existsSync(c)) return { discovered: true, path: c, channel: channel() };
+  }
+  return { discovered: false, path: null, channel: channel() };
+}
+
 // ---------------------------------------------------------------------------
 // Launch
 // ---------------------------------------------------------------------------

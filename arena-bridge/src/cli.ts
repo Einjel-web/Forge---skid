@@ -6,8 +6,8 @@
  *   forge-bridge selftest
  *   forge-bridge version | --help
  *
- * Scope is honest: this is the M0 arena-bridge tooling. The desktop GUI ships
- * with a later milestone; nothing here pretends otherwise.
+ * `serve` is the long-running bridge the FORGE runtime supervises (§2/§4):
+ * hono + playwright + zod, loopback only, single-flight chat.
  */
 
 import { createInterface } from 'node:readline';
@@ -50,9 +50,10 @@ if (!crashGuardFlag.__forgeCrashGuard) {
 }
 
 function help(): void {
-  console.log(`forge-bridge v${VERSION} — FORGE arena-bridge (milestone M0)
+  console.log(`forge-bridge v${VERSION} — FORGE arena-bridge
 
 usage:
+  forge-bridge serve [--port N]                     run the bridge server (default 127.0.0.1:20140)
   forge-bridge verify [--fill] [--update-baseline]   run the M0 gate (opens Chrome)
   forge-bridge inspect [--fill]                     selector candidate table from the live page
   forge-bridge selftest                             pure-logic tests (no browser, no network)
@@ -97,6 +98,31 @@ async function run(): Promise<number> {
       const m = await import('../scripts/selftest');
       const failed = await m.runSelftest();
       return failed > 0 ? 1 : 0;
+    }
+    case 'serve': {
+      // The long-running bridge the runtime supervises (§2): hono on
+      // 127.0.0.1, node:http adapter, single-flight chat.
+      const { createApp, createBridgeCtx } = await import('./server');
+      const { serveHono } = await import('./node_http');
+      const portArg = process.argv.indexOf('--port');
+      const port = portArg >= 0 ? Number(process.argv[portArg + 1]) : Number(process.env.FORGE_BRIDGE_PORT ?? 20140);
+      if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+        console.error(`forge-bridge serve: invalid --port '${process.argv[portArg + 1] ?? ''}'`);
+        return 2;
+      }
+      const ctx = createBridgeCtx();
+      const app = createApp(ctx);
+      const server = await serveHono(port, app);
+      console.log(`forge-bridge: serving http://127.0.0.1:${port} (pid ${process.pid})`);
+      const shutdown = () => {
+        server.close(() => process.exit(0));
+        setTimeout(() => process.exit(0), 2000).unref();
+      };
+      process.on('SIGINT', shutdown);
+      process.on('SIGTERM', shutdown);
+      // Park forever; the crash guard reports any late failure.
+      await new Promise(() => undefined);
+      return 0;
     }
     default:
       console.error(`forge-bridge: unknown command '${cmd}'\n`);
