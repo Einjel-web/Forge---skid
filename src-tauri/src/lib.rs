@@ -104,7 +104,7 @@ fn runtime_exe(res: &PathBuf) -> Result<PathBuf, String> {
 /// Poll /health until the runtime answers — the window must not paint first.
 fn wait_for_health(port: u16, timeout: Duration) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
-    let mut last_err = String::from("no attempt yet");
+    let mut last_err: Option<String> = None;
     loop {
         match TcpStream::connect(("127.0.0.1", port)) {
             Ok(mut s) => {
@@ -118,14 +118,15 @@ fn wait_for_health(port: u16, timeout: Duration) -> Result<(), String> {
                 if buf.contains("forge-runtime") {
                     return Ok(());
                 }
-                last_err = format!("port {} answered but not the FORGE runtime", port);
+                last_err = Some(format!("port {port} answered but not the FORGE runtime"));
             }
-            Err(e) => last_err = format!("connect 127.0.0.1:{port}: {e}"),
+            Err(e) => last_err = Some(format!("connect 127.0.0.1:{port}: {e}")),
         }
         if Instant::now() >= deadline {
             return Err(format!(
-                "the runtime did not answer /health within {}s ({last_err})",
-                timeout.as_secs()
+                "the runtime did not answer /health within {}s ({})",
+                timeout.as_secs(),
+                last_err.as_deref().unwrap_or("no attempt yet"),
             ));
         }
         std::thread::sleep(Duration::from_millis(250));
@@ -172,7 +173,7 @@ fn spawn_runtime(app: &tauri::AppHandle, state: &RuntimeState) -> Result<(), Str
         }
     }
 
-    let mut child = cmd.spawn().map_err(|e| format!("spawn {}: {e}", exe.display()))?;
+    let child = cmd.spawn().map_err(|e| format!("spawn {}: {e}", exe.display()))?;
     let pid = child.id();
     *state.child.lock().unwrap() = Some(child);
     *state.pid.lock().unwrap() = Some(pid);
@@ -305,7 +306,7 @@ fn win_close(window: WebviewWindow) {
 }
 
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(RuntimeState::default())
         .invoke_handler(tauri::generate_handler![
             runtime_status,
@@ -343,31 +344,15 @@ pub fn run() {
                         );
                     }
                 }
-            } else if let Some(e) = state.spawn_error.lock().ok().and_then(|g| g.clone()) {
+            } else if let Some(e) = state
+                .spawn_error
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or(None)
+            {
                 show_startup_error(&handle, &state, "could not launch the runtime", &e);
             }
             Ok(())
-        })
-        .on_run_event(|app, event| {
-            // Safety net: if the main window came up after setup and startup
-            // failed, make sure it lands on the error page, not on a dead URL.
-            if let tauri::RunEvent::Ready = event {
-                let state = app.state::<RuntimeState>();
-                let failed = state
-                    .spawn_error
-                    .lock()
-                    .ok()
-                    .and_then(|e| e.clone())
-                    .or_else(|| state.startup_error.lock().ok().and_then(|e| e.clone()));
-                if let Some(e) = failed {
-                    let title = if state.spawn_error.lock().map(|g| g.is_some()).unwrap_or(false) {
-                        "could not launch the runtime"
-                    } else {
-                        "the local runtime is not responding"
-                    };
-                    show_startup_error(&app.clone(), &state, title, &e);
-                }
-            }
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {
@@ -381,6 +366,26 @@ pub fn run() {
                 }
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running FORGE desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building FORGE desktop");
+    // Safety net (App::run): if the main window comes up after setup and
+    // startup failed, land it on the error page, not on a dead URL.
+    app.run(|app, event| {
+        if let tauri::RunEvent::Ready = event {
+            let state = app.state::<RuntimeState>();
+            let spawn_failed = state.spawn_error.lock().map(|g| g.clone()).unwrap_or(None);
+            let health_failed = state.startup_error.lock().map(|g| g.clone()).unwrap_or(None);
+            if spawn_failed.is_none() && health_failed.is_none() {
+                return;
+            }
+            let title = if spawn_failed.is_some() {
+                "could not launch the runtime"
+            } else {
+                "the local runtime is not responding"
+            };
+            if let Some(e) = spawn_failed.or(health_failed) {
+                show_startup_error(&app.clone(), &state, title, &e);
+            }
+        }
+    });
 }
