@@ -56,7 +56,7 @@ jobs:
               grep -B2 -A8 '^error' /tmp/check.log | head -n 160
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
-            grep -E '^error' /tmp/check.log | head -n 40 | sed 's/^/::error::/' || true
+            grep -A10 -E '^error' /tmp/check.log | head -n 120 | awk 'BEGIN{ORS=""} {gsub(/%/,"%%"); printf "%s%%0A", $0}' | sed 's/^/::error title=cargo check (runtime)::/' || true
             exit 1
           fi
           if ! cargo test 2>&1 | tee /tmp/test.log; then
@@ -66,7 +66,7 @@ jobs:
               grep -B2 -A8 -E '^(error|failures:)' /tmp/test.log | head -n 160
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
-            grep -E '^(error|test .* FAILED)' /tmp/test.log | head -n 40 | sed 's/^/::error::/' || true
+            grep -A10 -E '^(error|failures:|test .* FAILED)' /tmp/test.log | head -n 120 | awk 'BEGIN{ORS=""} {gsub(/%/,"%%"); printf "%s%%0A", $0}' | sed 's/^/::error title=cargo test (runtime)::/' || true
             exit 1
           fi
 
@@ -106,7 +106,7 @@ jobs:
               grep -B2 -A8 '^error' "$RUNNER_TEMP/checkw1.log" | head -n 160
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
-            grep -E '^error' "$RUNNER_TEMP/checkw1.log" | head -n 40 | sed 's/^/::error::/' || true
+            grep -A10 -E '^error' "$RUNNER_TEMP/checkw1.log" | head -n 120 | awk 'BEGIN{ORS=""} {gsub(/%/,"%%"); printf "%s%%0A", $0}' | sed 's/^/::error title=cargo check (runtime win)::/' || true
             exit 1
           fi
       - name: cargo check (src-tauri)
@@ -121,6 +121,6 @@ jobs:
               grep -B2 -A8 '^error' "$RUNNER_TEMP/checkw2.log" | head -n 200
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
-            grep -E '^error' "$RUNNER_TEMP/checkw2.log" | head -n 50 | sed 's/^/::error::/' || true
+            grep -A10 -E '^error' "$RUNNER_TEMP/checkw2.log" | head -n 160 | awk 'BEGIN{ORS=""} {gsub(/%/,"%%"); printf "%s%%0A", $0}' | sed 's/^/::error title=cargo check (src-tauri)::/' || true
             exit 1
           fi
