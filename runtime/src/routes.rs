@@ -70,7 +70,7 @@ async fn health(St(state): St<Arc<AppState>>) -> Json<Value> {
 }
 
 async fn doctor(St(state): St<Arc<AppState>>) -> Json<Value> {
-    crate::doctor::run(&state).await
+    Json(crate::doctor::run(&state).await)
 }
 
 async fn cost(St(state): St<Arc<AppState>>, Query(q): Query<CostQ>) -> Json<Value> {

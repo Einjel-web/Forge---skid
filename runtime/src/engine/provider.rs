@@ -37,7 +37,7 @@ pub struct Bridge {
 }
 
 impl Bridge {
-    pub new(port: u16) -> Self {
+    pub fn new(port: u16) -> Self {
         Self {
             base: format!("http://127.0.0.1:{port}"),
         }

@@ -56,7 +56,7 @@ jobs:
               grep -B2 -A8 '^error' /tmp/check.log | head -n 160
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
-            grep -A10 -E '^error' /tmp/check.log | head -n 120 | awk 'BEGIN{ORS=""} {gsub(/%/,"%%"); printf "%s%%0A", $0}' | sed 's/^/::error title=cargo check (runtime)::/' || true
+            grep -A10 -E '^error' /tmp/check.log | head -n 120 | sed -e 's/%/%25/g' -e 's/$/%0A/' | tr -d '\012' | sed 's/^/::error title=cargo check (runtime)::/' || true
             cargo check --all-targets --message-format=short 2>&1 | grep -E ': error' | head -n 60 | sed 's/^/::error::/' || true
             exit 1
           fi
@@ -67,7 +67,7 @@ jobs:
               grep -B2 -A8 -E '^(error|failures:)' /tmp/test.log | head -n 160
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
-            grep -A10 -E '^(error|failures:|test .* FAILED)' /tmp/test.log | head -n 120 | awk 'BEGIN{ORS=""} {gsub(/%/,"%%"); printf "%s%%0A", $0}' | sed 's/^/::error title=cargo test (runtime)::/' || true
+            grep -A10 -E '^(error|failures:|test .* FAILED)' /tmp/test.log | head -n 120 | sed -e 's/%/%25/g' -e 's/$/%0A/' | tr -d '\012' | sed 's/^/::error title=cargo test (runtime)::/' || true
             exit 1
           fi
 
@@ -107,7 +107,7 @@ jobs:
               grep -B2 -A8 '^error' "$RUNNER_TEMP/checkw1.log" | head -n 160
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
-            grep -A10 -E '^error' "$RUNNER_TEMP/checkw1.log" | head -n 120 | awk 'BEGIN{ORS=""} {gsub(/%/,"%%"); printf "%s%%0A", $0}' | sed 's/^/::error title=cargo check (runtime win)::/' || true
+            grep -A10 -E '^error' "$RUNNER_TEMP/checkw1.log" | head -n 120 | sed -e 's/%/%25/g' -e 's/$/%0A/' | tr -d '\012' | sed 's/^/::error title=cargo check (runtime win)::/' || true
             cargo check --all-targets --message-format=short 2>&1 | grep -E ': error' | head -n 60 | sed 's/^/::error::/' || true
             exit 1
           fi
@@ -123,7 +123,7 @@ jobs:
               grep -B2 -A8 '^error' "$RUNNER_TEMP/checkw2.log" | head -n 200
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
-            grep -A10 -E '^error' "$RUNNER_TEMP/checkw2.log" | head -n 160 | awk 'BEGIN{ORS=""} {gsub(/%/,"%%"); printf "%s%%0A", $0}' | sed 's/^/::error title=cargo check (src-tauri)::/' || true
+            grep -A10 -E '^error' "$RUNNER_TEMP/checkw2.log" | head -n 160 | sed -e 's/%/%25/g' -e 's/$/%0A/' | tr -d '\012' | sed 's/^/::error title=cargo check (src-tauri)::/' || true
             cargo check --message-format=short 2>&1 | grep -E ': error' | head -n 80 | sed 's/^/::error::/' || true
             exit 1
           fi

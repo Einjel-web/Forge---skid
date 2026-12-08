@@ -223,7 +223,7 @@ pub async fn run_session(state: Arc<AppState>, cell: Arc<SessionCell>, deps: Arc
                         continue;
                     }
                     Decision::NeedPrompt => {
-                        if !await wait_permission(&cell, &call_id, &tool, &input).await {
+                        if !wait_permission(&cell, &call_id, &tool, &input).await {
                             // Operator paused/cancelled while the modal was open.
                             return;
                         }
@@ -461,7 +461,9 @@ async fn run_subagent(state: &Arc<AppState>, cell: &Arc<SessionCell>, input: &Va
     } else {
         parent_mode
     };
-    let (child_id, rx) = state.spawn_child(parent_id, description.clone(), workspace, mode);
+    let (child_id, rx) = state
+        .spawn_child(parent_id, description.clone(), workspace, mode)
+        .await;
     cell.emit(json!({"type": "subagent_start", "child": child_id, "description": description}));
     let result = rx.await.map_err(|_| "subagent channel closed".to_string())?;
     cell.emit(json!({"type": "subagent_end", "child": child_id}));
