@@ -1,64 +1,101 @@
 import { useEffect, useState } from 'react';
-
-type Health = {
-  status: string;
-  version: string;
-  sessions: number;
-  bridge: { url: string; healthy: boolean; red: boolean; reason: string };
-  workspace: string;
-};
+import TitleBar from './components/TitleBar';
+import Sidebar from './components/Sidebar';
+import Transcript from './components/Transcript';
+import Composer from './components/Composer';
+import {
+  CommandPalette,
+  DiagnosticsDialog,
+  NewTaskDialog,
+  PermissionModal,
+  SettingsDialog,
+} from './components/Modals';
+import { useApp } from './lib/store';
 
 /**
- * Scaffold shell — replaced by the full §7 layout (title bar, transcript,
- * command bar, settings, diagnostics). Kept functional: it reads /health so
- * the first build already proves the runtime wiring end to end.
+ * FORGE shell (§7): title bar → sidebar + transcript + composer, with the
+ * permission modal, command palette (Ctrl+K), settings and diagnostics.
+ * One bundle serves both Tauri and the browser (§5.1).
  */
 export default function App() {
-  const [health, setHealth] = useState<Health | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const load = useApp((s) => s.load);
+  const activeId = useApp((s) => s.activeId);
+  const toast = useApp((s) => s.toast);
+  const settingsOpen = useApp((s) => s.settingsOpen);
+  const diagOpen = useApp((s) => s.diagOpen);
+  const paletteOpen = useApp((s) => s.paletteOpen);
+  const setModal = useApp((s) => s.setModal);
+  const [newOpen, setNewOpen] = useState(false);
 
   useEffect(() => {
-    let alive = true;
-    const tick = async () => {
-      try {
-        const r = await fetch('/health');
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        const v = (await r.json()) as Health;
-        if (alive) {
-          setHealth(v);
-          setError(null);
+    void load();
+    const id = window.setInterval(() => void load(), 10_000);
+    return () => window.clearInterval(id);
+  }, [load]);
+
+  // Global keys: Esc → pause the active turn; Ctrl/Cmd+K → palette.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        const st = useApp.getState();
+        const state = st.session?.status.state;
+        if (state === 'running' || state === 'waiting_permission') {
+          e.preventDefault();
+          void st.pause();
+        } else if (st.paletteOpen || st.settingsOpen || st.diagOpen) {
+          st.setModal('palette', false);
+          st.setModal('settings', false);
+          st.setModal('diag', false);
         }
-      } catch (e) {
-        if (alive) setError(e instanceof Error ? e.message : String(e));
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        useApp.getState().setModal('palette', !useApp.getState().paletteOpen);
       }
     };
-    tick();
-    const id = window.setInterval(tick, 5000);
-    return () => {
-      alive = false;
-      window.clearInterval(id);
-    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
   }, []);
 
   return (
-    <div className="flex h-screen w-screen flex-col items-center justify-center gap-4 bg-zinc-950 text-zinc-200">
-      <h1 className="text-3xl font-semibold tracking-tight">FORGE</h1>
-      <p className="text-sm text-zinc-500">local planner · your machine · your session</p>
-      {error && <p className="text-sm text-red-400">runtime unreachable: {error}</p>}
-      {health && (
-        <div className="rounded-lg border border-zinc-800 bg-zinc-900 p-4 font-mono text-xs">
-          <div>
-            runtime <span className="text-emerald-400">{health.status}</span> v{health.version}
-          </div>
-          <div>
-            bridge{' '}
-            <span className={health.bridge.healthy ? 'text-emerald-400' : 'text-amber-400'}>
-              {health.bridge.healthy ? 'healthy' : 'waiting'}
-            </span>{' '}
-            {health.bridge.url}
-          </div>
-          <div>sessions: {health.sessions}</div>
-          <div className="text-zinc-500">{health.workspace}</div>
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-zinc-950 text-zinc-200">
+      <TitleBar />
+      <div className="flex min-h-0 flex-1">
+        <Sidebar onNew={() => setNewOpen(true)} />
+        <main className="flex min-w-0 flex-1 flex-col">
+          {activeId ? (
+            <>
+              <Transcript />
+              <Composer onNewTask={() => setNewOpen(true)} />
+            </>
+          ) : (
+            <div className="flex flex-1 flex-col items-center justify-center gap-4 px-6 text-center">
+              <div className="text-5xl">◈</div>
+              <h1 className="text-xl font-semibold tracking-tight text-zinc-100">FORGE</h1>
+              <p className="max-w-md text-sm text-zinc-500">
+                LMArena decides, FORGE writes. Your planner runs in your own account; every edit,
+                command and approval happens here, on this machine — visible, pausable, logged.
+              </p>
+              <button
+                onClick={() => setNewOpen(true)}
+                className="rounded-lg bg-amber-500/90 px-4 py-2 text-sm font-medium text-zinc-950 hover:bg-amber-400"
+              >
+                Start a task
+              </button>
+            </div>
+          )}
+        </main>
+      </div>
+
+      <PermissionModal />
+      <NewTaskDialog open={newOpen} onClose={() => setNewOpen(false)} />
+      <SettingsDialog open={settingsOpen} onClose={() => setModal('settings', false)} />
+      <DiagnosticsDialog open={diagOpen} onClose={() => setModal('diag', false)} />
+      <CommandPalette open={paletteOpen} onClose={() => setModal('palette', false)} />
+
+      {toast && (
+        <div className="fixed bottom-4 left-1/2 z-[60] max-w-[90vw] -translate-x-1/2 rounded-lg border border-zinc-700 bg-zinc-900 px-4 py-2 text-sm text-zinc-200 shadow-xl">
+          {toast}
         </div>
       )}
     </div>

@@ -10,8 +10,20 @@ export default defineConfig({
   server: {
     port: 5173,
     strictPort: true,
-    // Browser mode talks to the runtime on 127.0.0.1:20141 — same origin,
-    // no proxy needed when served from the runtime itself.
+    // Dev-only: browser mode is same-origin when served from the runtime at
+    // /ui; the proxy exists solely for `vite dev` on :5173.
+    proxy: {
+      '/health': 'http://127.0.0.1:20141',
+      '/sessions': 'http://127.0.0.1:20141',
+      '/events': 'http://127.0.0.1:20141',
+      '/permission': 'http://127.0.0.1:20141',
+      '/models': 'http://127.0.0.1:20141',
+      '/checkpoints': 'http://127.0.0.1:20141',
+      '/diagnostics': 'http://127.0.0.1:20141',
+      '/doctor': 'http://127.0.0.1:20141',
+      '/cost': 'http://127.0.0.1:20141',
+      '/calibrate': 'http://127.0.0.1:20141',
+    },
   },
   build: {
     outDir: 'dist',
