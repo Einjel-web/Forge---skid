@@ -116,6 +116,7 @@ fn line_diff(old: &str, new: &str) -> String {
                 added.push(b[j]);
                 j += 1;
             }
+            let progressed = !removed.is_empty() || !added.is_empty();
             for l in removed {
                 out.push_str(&format!("- {l}\n"));
                 emitted += 1;
@@ -124,7 +125,7 @@ fn line_diff(old: &str, new: &str) -> String {
                 out.push_str(&format!("+ {l}\n"));
                 emitted += 1;
             }
-            if removed.is_empty() && added.is_empty() {
+            if !progressed {
                 break;
             }
         }

@@ -202,7 +202,8 @@ pub fn resume(base: &str, id: Option<&str>) -> ExitCode {
         Some(s) => s.to_string(),
         None => {
             // --continue: most recently updated session.
-            let Ok((200, text)) = http::blocking_get(base, "/sessions") else {
+            // blocking_get already fails on non-2xx — no status tuple here.
+            let Ok(text) = http::blocking_get(base, "/sessions") else {
                 eprintln!("forge: cannot list sessions — is forge-runtime running?");
                 return ExitCode::from(1);
             };
@@ -237,7 +238,7 @@ pub fn resume(base: &str, id: Option<&str>) -> ExitCode {
 }
 
 fn print_summary(base: &str, id: &str) {
-    if let Ok((200, text)) = http::blocking_get(base, &format!("/cost?session={id}")) {
+    if let Ok(text) = http::blocking_get(base, &format!("/cost?session={id}")) {
         if let Ok(v) = serde_json::from_str::<Value>(&text) {
             println!(
                 "[tokens est: {} in / {} out]",

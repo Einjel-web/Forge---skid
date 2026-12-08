@@ -82,7 +82,7 @@ impl Bridge {
                             },
                             Some("call") => Parse::Call {
                                 tool: v["parse"]["tool"].as_str().unwrap_or("").to_string(),
-                                input: v["parse"]["input"].clone().unwrap_or(json!({})),
+                                input: v["parse"].get("input").cloned().unwrap_or_else(|| json!({})),
                             },
                             _ => Parse::Missing,
                         };

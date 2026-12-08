@@ -35,7 +35,7 @@ fn wire_messages(msgs: &[Msg]) -> Vec<Value> {
     msgs.iter()
         .map(|m| {
             json!({
-                "role": if m.role == "tool" { "user" } else { m.role },
+                "role": if m.role == "tool" { "user" } else { m.role.as_str() },
                 "content": m.content,
             })
         })
@@ -428,7 +428,8 @@ async fn compact(state: &Arc<AppState>, cell: &Arc<SessionCell>, deps: &EngineDe
         return Ok(());
     }
     let mut s = cell.data.write().await;
-    let keep: Vec<Msg> = s.messages.split_off(s.messages.len().saturating_sub(KEEP_RECENT));
+    let split_at = s.messages.len().saturating_sub(KEEP_RECENT);
+    let keep: Vec<Msg> = s.messages.split_off(split_at);
     let mut new_front = vec![Msg::user(format!("[Conversation compacted — earlier turns summarized]\n{summary}"))];
     new_front.extend(keep);
     s.messages = new_front;
