@@ -46,8 +46,9 @@ jobs:
           STAGE=dist-stage
           rm -rf "$STAGE"
           mkdir -p "$STAGE/ui/dist"
-          cp runtime/target/release/forge-runtime.exe "$STAGE/"
-          cp runtime/target/release/forge.exe "$STAGE/"
+          # Workspace target dir lives at the repo root (Cargo workspace).
+          cp target/release/forge-runtime.exe "$STAGE/"
+          cp target/release/forge.exe "$STAGE/"
           cp arena-bridge/dist/forge-bridge.exe "$STAGE/"
           cp -r ui/dist/. "$STAGE/ui/dist/"
           printf 'FORGE %s\n\nThis folder is a portable install:\n  forge.exe              desktop app (spawns the runtime)\n  forge-runtime.exe      local server on 127.0.0.1:20141 (serves /ui)\n  forge-bridge.exe       LMArena bridge on 127.0.0.1:20140\n  ui/                    built interface\n\nRun forge.exe, or open http://127.0.0.1:20141/ui in a browser.\nNothing phones home; sessions live in your data directory.\n' "${GITHUB_REF_NAME}" > "$STAGE/README.txt"
@@ -57,6 +58,7 @@ jobs:
           rm -rf src-tauri/ui-dist
           mkdir -p src-tauri/ui-dist
           cp -r ui/dist/. src-tauri/ui-dist/
+          ls -la "$STAGE" src-tauri/*.exe
       - name: Tauri build (NSIS installer)
         run: pnpm exec tauri build
       - name: Smoke — runtime /health + /ui + bridge exe on this machine

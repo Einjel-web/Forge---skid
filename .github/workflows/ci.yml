@@ -44,7 +44,7 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            runtime/target
+            target
           key: rust-linux-${{ hashFiles('**/Cargo.lock') }}
       - name: cargo check + test (runtime)
         working-directory: runtime
@@ -82,8 +82,7 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            runtime/target
-            src-tauri/target
+            target
           key: rust-windows-${{ hashFiles('**/Cargo.lock') }}
       - name: cargo check (runtime on Windows)
         working-directory: runtime
