@@ -52,14 +52,12 @@ jobs:
           set -o pipefail
           if ! cargo check --all-targets 2>&1 | tee /tmp/check.log; then
             set +e
-            tail -n 150 /tmp/check.log | sed -e 's/%/%25/g' -e 's/$/%0A/' | tr -d '\012' | sed 's/^/::error title=cargo check (runtime)::/' || true
-            echo "::error::cargo check (runtime) failed — see annotation above"
+            LOG_PATH=/tmp/check.log ANN_TITLE='cargo check (runtime)' bash "$GITHUB_WORKSPACE/ci/annotate.sh" || true
             exit 1
           fi
           if ! cargo test 2>&1 | tee /tmp/test.log; then
             set +e
-            tail -n 150 /tmp/test.log | sed -e 's/%/%25/g' -e 's/$/%0A/' | tr -d '\012' | sed 's/^/::error title=cargo test (runtime)::/' || true
-            echo "::error::cargo test (runtime) failed — see annotation above"
+            LOG_PATH=/tmp/test.log ANN_TITLE='cargo test (runtime)' bash "$GITHUB_WORKSPACE/ci/annotate.sh" || true
             exit 1
           fi
 
@@ -94,8 +92,7 @@ jobs:
           set -o pipefail
           if ! cargo check --all-targets 2>&1 | tee "$RUNNER_TEMP/checkw1.log"; then
             set +e
-            tail -n 150 "$RUNNER_TEMP/checkw1.log" | sed -e 's/%/%25/g' -e 's/$/%0A/' | tr -d '\012' | sed 's/^/::error title=cargo check (runtime win)::/' || true
-            echo "::error::cargo check (runtime windows) failed — see annotation above"
+            LOG_PATH="$RUNNER_TEMP/checkw1.log" ANN_TITLE='cargo check (runtime win)' bash "$GITHUB_WORKSPACE/ci/annotate.sh" || true
             exit 1
           fi
       - name: cargo check (src-tauri)
@@ -105,7 +102,6 @@ jobs:
           set -o pipefail
           if ! cargo check 2>&1 | tee "$RUNNER_TEMP/checkw2.log"; then
             set +e
-            tail -n 150 "$RUNNER_TEMP/checkw2.log" | sed -e 's/%/%25/g' -e 's/$/%0A/' | tr -d '\012' | sed 's/^/::error title=cargo check (src-tauri)::/' || true
-            echo "::error::cargo check (src-tauri) failed — see annotation above"
+            LOG_PATH="$RUNNER_TEMP/checkw2.log" ANN_TITLE='cargo check (src-tauri)' bash "$GITHUB_WORKSPACE/ci/annotate.sh" || true
             exit 1
           fi
