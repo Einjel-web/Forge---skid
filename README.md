@@ -32,37 +32,43 @@ requires a reinstall.** Every failure produces an observable state and a recover
 
 ## Status
 
-M0 in progress. Milestones execute in order; a milestone does not start until the
-previous gate passes (§10).
+**v1.0.0 released — the full desktop app** (operator directive compressed the
+milestone order: everything ships in one CI-built release, every gate green).
 
 | Milestone | State |
 |---|---|
-| M0 — browser, selectors, verify, fingerprint baseline | **here** — gate is `npm run verify` |
-| M1 — chat.ts, server, SSE endpoints | not started (blocked on M0 gate) |
-| M2+ — prompt protocol, tools, engine, UI, shell | not started |
+| M0 — browser, selectors, verify, fingerprint baseline | built — gate is `npm run verify` (runs on your machine) |
+| M1 — chat driver, server, SSE endpoints | built — `forge-bridge serve` |
+| M2 — prompt protocol, reply grammar, repair budget | built — parser owns prompt+parse together |
+| M3/M4 — engine, 14 tools, permissions, sessions, doctor | built — `runtime/` crate, cargo tests green |
+| M5 — Agent Mode | honest gate: refuses with the exact error until probed |
+| M6 — React UI + Tauri shell | built — one bundle for Tauri and browser |
+| M7 — hardening | CI: forbidden-strings grep, selftests, bundle budget, cargo check/test on Linux + Windows |
 
 `BENCHMARK.md` is written by the verify gate with measured values only — it does not
-exist until the first green run.
+exist until the first green run on your machine.
 
-## Releases — prebuilt Windows exe
+## Releases — full app (v1.0.0+)
 
-Every `v*` tag builds a single-file executable on CI (`windows-latest`, Node SEA)
-and attaches it to a GitHub Release:
+Every `v*` tag builds the **whole app** on CI (gates → bridge SEA → runtime
+release build → Tauri NSIS → smoke of `/health` + `/ui` + doctor → package):
 
-- **Download:** https://github.com/Einjel-web/Forge---skid/releases
-- Asset: `forge-bridge-win64-<tag>.exe` (+ `SHA256SUMS.txt`)
+- **Download:** https://github.com/Einjel-web/Forge---skid/releases/tag/v1.0.0
+- `FORGE-Setup-v1.0.0.exe` — NSIS installer (per-user)
+- `FORGE-portable-v1.0.0.zip` — portable folder (app + runtime + bridge + UI)
+- `forge-bridge-win64-v1.0.0.exe` — standalone bridge for terminal use
+- `SHA256SUMS.txt` — verify what you downloaded
 
 ```powershell
-.\forge-bridge-win64-v0.1.1.exe --help
-.\forge-bridge-win64-v0.1.1.exe selftest     # pure-logic tests, no browser
-.\forge-bridge-win64-v0.1.1.exe verify       # the M0 gate (opens Chrome)
+# terminal-only use of the bridge:
+.\forge-bridge-win64-v1.0.0.exe --help
+.\forge-bridge-win64-v1.0.0.exe selftest    # pure-logic tests, no browser
+.\forge-bridge-win64-v1.0.0.exe serve       # bridge on 127.0.0.1:20140
 ```
 
-The exe embeds the bridge as it existed at the tag. Inside a source checkout it
-re-reads `src/selectors.ts` and writes `BENCHMARK.md` / `.diagnostics/` there;
-outside a checkout those land next to the working directory under `.forge/`.
-Requirements are the same as below: Google Chrome, an LMArena account, Chrome
-closed while `verify` runs. The build is reproducible from the tag — the
+First run of the app: log into LMArena in the Chrome window FORGE opens →
+Settings → **Calibrate selectors** → New task. `forge doctor` (or Settings →
+Run doctor) reports every subsystem. The build is reproducible from the tag —
 workflow is `.github/workflows/release.yml`.
 
 ## Quickstart (M0, from source)
