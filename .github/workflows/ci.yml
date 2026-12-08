@@ -53,10 +53,10 @@ jobs:
             {
               echo '### cargo check — runtime failed'
               echo '```'
-              grep -B2 -A8 '^error' /tmp/check.log | head -n 160
+              grep -B2 -A40 '^error' /tmp/check.log | head -n 240
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
-            grep -A10 -E '^error' /tmp/check.log | head -n 120 | sed -e 's/%/%25/g' -e 's/$/%0A/' | tr -d '\012' | sed 's/^/::error title=cargo check (runtime)::/' || true
+            grep -A40 -E '^error' /tmp/check.log | head -n 240 | sed -e 's/%/%25/g' -e 's/$/%0A/' | tr -d '\012' | sed 's/^/::error title=cargo check (runtime)::/' || true
             cargo check --all-targets --message-format=short 2>&1 | grep -E ': error' | head -n 60 | sed 's/^/::error::/' || true
             exit 1
           fi
@@ -64,7 +64,7 @@ jobs:
             {
               echo '### cargo test — runtime failed'
               echo '```'
-              grep -B2 -A8 -E '^(error|failures:)' /tmp/test.log | head -n 160
+              grep -B2 -A20 -E '^(error|failures:)' /tmp/test.log | head -n 200
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
             grep -A10 -E '^(error|failures:|test .* FAILED)' /tmp/test.log | head -n 120 | sed -e 's/%/%25/g' -e 's/$/%0A/' | tr -d '\012' | sed 's/^/::error title=cargo test (runtime)::/' || true
@@ -104,10 +104,10 @@ jobs:
             {
               echo '### cargo check — runtime (windows) failed'
               echo '```'
-              grep -B2 -A8 '^error' "$RUNNER_TEMP/checkw1.log" | head -n 160
+              grep -B2 -A40 '^error' "$RUNNER_TEMP/checkw1.log" | head -n 240
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
-            grep -A10 -E '^error' "$RUNNER_TEMP/checkw1.log" | head -n 120 | sed -e 's/%/%25/g' -e 's/$/%0A/' | tr -d '\012' | sed 's/^/::error title=cargo check (runtime win)::/' || true
+            grep -A40 -E '^error' "$RUNNER_TEMP/checkw1.log" | head -n 240 | sed -e 's/%/%25/g' -e 's/$/%0A/' | tr -d '\012' | sed 's/^/::error title=cargo check (runtime win)::/' || true
             cargo check --all-targets --message-format=short 2>&1 | grep -E ': error' | head -n 60 | sed 's/^/::error::/' || true
             exit 1
           fi
@@ -120,10 +120,10 @@ jobs:
             {
               echo '### cargo check — src-tauri failed'
               echo '```'
-              grep -B2 -A8 '^error' "$RUNNER_TEMP/checkw2.log" | head -n 200
+              grep -B2 -A60 '^error' "$RUNNER_TEMP/checkw2.log" | head -n 300; grep -E 'panicked|not found|missing' "$RUNNER_TEMP/checkw2.log" | head -n 20
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
-            grep -A10 -E '^error' "$RUNNER_TEMP/checkw2.log" | head -n 160 | sed -e 's/%/%25/g' -e 's/$/%0A/' | tr -d '\012' | sed 's/^/::error title=cargo check (src-tauri)::/' || true
+            grep -A60 -E '^error' "$RUNNER_TEMP/checkw2.log" | head -n 300 | sed -e 's/%/%25/g' -e 's/$/%0A/' | tr -d '\012' | sed 's/^/::error title=cargo check (src-tauri)::/' || true
             cargo check --message-format=short 2>&1 | grep -E ': error' | head -n 80 | sed 's/^/::error::/' || true
             exit 1
           fi
