@@ -1,0 +1,34 @@
+@import 'tailwindcss';
+
+/* §5.1 lean ledger: no webfonts, no CSS-in-JS, no runtime theme fetch. */
+:root {
+  color-scheme: dark;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family:
+    ui-sans-serif,
+    system-ui,
+    -apple-system,
+    'Segoe UI',
+    Roboto,
+    Helvetica,
+    Arial,
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+  user-select: none;
+}
+
+/* The composer may select text. */
+textarea {
+  user-select: text;
+}

@@ -1,7 +1,8 @@
-# FORGE workspace packages. Packages join this list as their milestone lands:
-#   arena-bridge  (M0–M2)
-#   runtime       (M3+)
-#   ui            (M6 — listed here when scaffolded)
-#   cli           (M4+)
 packages:
   - arena-bridge
+  - ui
+
+# pnpm 10 blocks dependency build scripts by default; esbuild (vite) needs
+# its postinstall to fetch the platform binary.
+onlyBuiltDependencies:
+  - esbuild

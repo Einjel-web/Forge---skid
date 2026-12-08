@@ -1,0 +1,42 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "FORGE",
+  "version": "1.0.0",
+  "identifier": "dev.forge.desktop",
+  "build": {
+    "frontendDist": "../ui/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "FORGE",
+        "width": 1280,
+        "height": 860,
+        "minWidth": 940,
+        "minHeight": 620,
+        "center": true,
+        "resizable": true,
+        "decorations": false,
+        "url": "http://127.0.0.1:20141/ui"
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "zip"],
+    "resources": {
+      "forge-runtime.exe": "forge-runtime.exe",
+      "forge-bridge.exe": "forge-bridge.exe",
+      "ui-dist": "ui-dist"
+    },
+    "icon": ["icons/icon.png", "icons/icon.ico"],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    }
+  }
+}

@@ -1,8 +1,12 @@
 node_modules/
 dist/
+target/
 *.tsbuildinfo
 .diagnostics/
 .forge/
 .forge-checkpoints/
 *.log
 .DS_Store
+# packaged UI is copied in by the release build — keep only the placeholder
+src-tauri/ui-dist/*
+!src-tauri/ui-dist/.gitkeep

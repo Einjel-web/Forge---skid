@@ -1,0 +1,85 @@
+name: ci
+
+# Every push: gates (forbidden strings, TS typecheck, selftests, UI build +
+# bundle budget) and Rust compilation. This is also the compile oracle for the
+# runtime and Tauri crates.
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Install pnpm
+        run: npm install -g pnpm@10
+      - name: Install dependencies
+        run: pnpm install
+      - name: Forbidden strings (§11)
+        run: node ci/grep-forbidden.mjs
+      - name: Bridge typecheck + selftests
+        run: |
+          pnpm -C arena-bridge run typecheck
+          pnpm -C arena-bridge run test
+      - name: UI build + bundle budget (§8)
+        run: |
+          pnpm -C ui run build
+          node ci/bundle-size.mjs
+
+  rust-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            runtime/target
+          key: rust-linux-${{ hashFiles('**/Cargo.lock') }}
+      - name: cargo check + test (runtime)
+        working-directory: runtime
+        run: |
+          cargo check --all-targets
+          cargo test
+
+  rust-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Install pnpm
+        shell: bash
+        run: npm install -g pnpm@10
+      - name: UI dist (tauri codegen reads frontendDist at compile time)
+        shell: bash
+        run: |
+          pnpm install
+          pnpm -C ui run build
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            runtime/target
+            src-tauri/target
+          key: rust-windows-${{ hashFiles('**/Cargo.lock') }}
+      - name: cargo check (runtime on Windows)
+        working-directory: runtime
+        shell: bash
+        run: cargo check --all-targets
+      - name: cargo check (src-tauri)
+        working-directory: src-tauri
+        shell: bash
+        run: cargo check

@@ -1,0 +1,36 @@
+[package]
+name = "forge-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FORGE runtime — engine, tools, sandbox, sessions, doctor (§3)"
+
+# lib + two bins: `forge-runtime` (the server) and `forge` (thin client, §3/cli).
+[lib]
+name = "forge_runtime"
+path = "src/lib.rs"
+
+[[bin]]
+name = "forge-runtime"
+path = "src/main.rs"
+
+[[bin]]
+name = "forge"
+path = "src/bin/forge.rs"
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+encoding_rs = "0.8"
+ignore = "0.4"
+globset = "0.4"
+regex = "1"
+futures = "0.3"
+futures-util = "0.3"
+
+# Unix-only: process-group kill for the Bash tool tree (§6.5).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

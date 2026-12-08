@@ -10,6 +10,14 @@
     "typecheck": "npm --prefix arena-bridge run typecheck --",
     "lint:forbidden": "node ci/grep-forbidden.mjs",
     "lint:size": "node ci/bundle-size.mjs",
-    "ci": "npm run lint:forbidden && npm run typecheck && npm run test && npm run lint:size"
+    "ci": "npm run lint:forbidden && npm run typecheck && npm run test && npm run lint:size",
+    "gates": "node ci/grep-forbidden.mjs && pnpm -F arena-bridge exec tsc --noEmit && pnpm -F arena-bridge test && pnpm -F @forge/ui build && node ci/bundle-size.mjs",
+    "gates:fast": "node ci/grep-forbidden.mjs && node ci/bundle-size.mjs",
+    "build:desktop": "tauri build",
+    "dev:ui": "pnpm -F @forge/ui dev",
+    "clean": "node scripts/clean.mjs"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.0.0"
   }
 }

@@ -1,0 +1,548 @@
+//! HTTP API (§3): sessions · events(SSE) · models · checkpoints ·
+//! diagnostics · health · doctor · cost · permission · calibrate · /ui.
+
+use std::convert::Infallible;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::{
+    extract::{Path as AxPath, Query, State as St, Json},
+    http::{header, StatusCode, Uri},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
+    routing::{get, post},
+    Router,
+};
+use futures::stream::{self, Stream};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::engine::session::Status;
+use crate::state::AppState;
+
+pub fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/sessions", get(list_sessions).post(create_session))
+        .route("/sessions/{id}", get(get_session))
+        .route("/sessions/{id}/messages", post(add_message))
+        .route("/sessions/{id}/pause", post(pause))
+        .route("/sessions/{id}/resume", post(resume))
+        .route("/permission", post(permission))
+        .route("/events", get(events))
+        .route("/models", get(models))
+        .route("/checkpoints", get(checkpoints))
+        .route("/checkpoints/restore", post(restore))
+        .route("/diagnostics", get(diagnostics))
+        .route("/diagnostics/dump", post(diag_dump))
+        .route("/doctor", get(doctor))
+        .route("/cost", get(cost))
+        .route("/calibrate", post(calibrate))
+        .route("/ui", get(ui_root))
+        .route("/ui/", get(ui_root))
+        .route("/ui/{*path}", get(ui_file))
+        .fallback(ui_root)
+        .with_state(state)
+}
+
+fn err(code: StatusCode, message: &str) -> Response {
+    (code, Json(json!({"error": {"message": message}}))).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Health / doctor / cost / models
+// ---------------------------------------------------------------------------
+
+async fn health(St(state): St<Arc<AppState>>) -> Json<Value> {
+    let bridge = state.bridge.read().await.clone();
+    let sessions = state.sessions.read().await.len();
+    Json(json!({
+        "status": if bridge.red { "degraded" } else { "ok" },
+        "service": "forge-runtime",
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptime_secs": crate::engine::session::now().saturating_sub(state.started),
+        "sessions": sessions,
+        "bridge": bridge,
+        "workspace": state.config.workspace.display().to_string(),
+    }))
+}
+
+async fn doctor(St(state): St<Arc<AppState>>) -> Json<Value> {
+    crate::doctor::run(&state).await
+}
+
+async fn cost(St(state): St<Arc<AppState>>, Query(q): Query<CostQ>) -> Json<Value> {
+    let mut total_in = 0u64;
+    let mut total_out = 0u64;
+    let mut per_session = Vec::new();
+    for (id, cell) in state.sessions.read().await.clone() {
+        let s = cell.data.read().await;
+        total_in += s.tokens_in;
+        total_out += s.tokens_out;
+        per_session.push(json!({"id": id, "tokens_in_est": s.tokens_in, "tokens_out_est": s.tokens_out}));
+    }
+    let scope = match q.session {
+        Some(sid) => per_session.into_iter().filter(|p| p["id"] == sid.as_str()).collect::<Vec<_>>(),
+        None => per_session,
+    };
+    Json(json!({
+        "tokens_in_est": total_in,
+        "tokens_out_est": total_out,
+        "sessions": scope,
+        "note": "estimates (chars/4 from the bridge) — never measured token counts, never currency (§0.3)",
+    }))
+}
+
+#[derive(Deserialize)]
+struct CostQ {
+    session: Option<String>,
+}
+
+async fn models(St(state): St<Arc<AppState>>) -> Response {
+    let (status, body) = match crate::http::get(
+        &format!("http://127.0.0.1:{}", state.config.bridge_port),
+        "/v1/models",
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return err(StatusCode::BAD_GATEWAY, &format!("bridge unreachable: {}", e.0)),
+    };
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(body))
+        .unwrap_or_else(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"))
+}
+
+// ---------------------------------------------------------------------------
+// Sessions
+// ---------------------------------------------------------------------------
+
+async fn list_sessions(St(state): St<Arc<AppState>>) -> Json<Value> {
+    let mut out = Vec::new();
+    for (id, cell) in state.sessions.read().await.clone() {
+        let s = cell.data.read().await;
+        out.push(json!({
+            "id": s.id.clone(),
+            "title": s.title.clone(),
+            "status": s.status.clone(),
+            "mode": s.mode.clone(),
+            "updated": s.updated,
+            "created": s.created,
+            "messages": s.messages.len(),
+            "est_tokens": s.est_tokens(),
+            "parent": s.parent.clone(),
+            "engine_alive": cell.engine_alive.load(std::sync::atomic::Ordering::SeqCst),
+        }));
+    }
+    out.sort_by_key(|v| std::cmp::Reverse(v["updated"].as_u64().unwrap_or(0)));
+    Json(json!({"sessions": out}))
+}
+
+async fn get_session(St(state): St<Arc<AppState>>, AxPath(id): AxPath<String>) -> Response {
+    // Disk-first so a restart still lists old sessions (§6.6 recovery).
+    let Some(cell) = state.load_from_disk(&id).await else {
+        return err(StatusCode::NOT_FOUND, &format!("no session {id}"));
+    };
+    let s = cell.data.read().await;
+    let todos = s.todos.read().await.clone();
+    Json(json!({
+        "id": s.id.clone(),
+        "title": s.title.clone(),
+        "status": s.status.clone(),
+        "mode": s.mode.clone(),
+        "workspace": s.workspace.display().to_string(),
+        "messages": s.messages.clone(),
+        "always_allow": s.always_allow.iter().cloned().collect::<Vec<_>>(),
+        "todos": todos,
+        "pending": s.pending.clone(),
+        "tokens_in_est": s.tokens_in,
+        "tokens_out_est": s.tokens_out,
+        "parent": s.parent.clone(),
+        "created": s.created,
+        "updated": s.updated,
+        "engine_alive": cell.engine_alive.load(std::sync::atomic::Ordering::SeqCst),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct CreateBody {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    workspace: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    task: Option<String>,
+}
+
+async fn create_session(
+    St(state): St<Arc<AppState>>,
+    Json(body): Json<CreateBody>,
+) -> Response {
+    let mode = body.mode.unwrap_or_else(|| "default".into());
+    if !["default", "acceptEdits", "plan", "bypassPermissions"].contains(&mode.as_str()) {
+        return err(StatusCode::UNPROCESSABLE_ENTITY, "mode must be default | acceptEdits | plan | bypassPermissions");
+    }
+    let title = body
+        .title
+        .clone()
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| body.task.clone().unwrap_or_else(|| "New session".into()));
+    let ws = body.workspace.as_ref().map(PathBuf::from);
+    let cell = state.create_session(&title, ws, &mode).await;
+    if let Some(task) = body.task.filter(|t| !t.trim().is_empty()) {
+        {
+            let mut s = cell.data.write().await;
+            let msg = crate::engine::session::Msg::user(task);
+            s.messages.push(msg.clone());
+            s.touch();
+            cell.log_msg(&msg);
+            cell.emit(json!({"type": "message", "msg": msg}));
+        }
+    }
+    state.start_engine(Arc::clone(&cell));
+    let id = cell.data.read().await.id.clone();
+    Json(json!({"id": id})).into_response()
+}
+
+#[derive(Deserialize)]
+struct MessageBody {
+    text: String,
+}
+
+async fn add_message(
+    St(state): St<Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<MessageBody>,
+) -> Response {
+    if body.text.trim().is_empty() {
+        return err(StatusCode::UNPROCESSABLE_ENTITY, "text must not be empty");
+    }
+    let Some(cell) = state.load_from_disk(&id).await else {
+        return err(StatusCode::NOT_FOUND, &format!("no session {id}"));
+    };
+    {
+        let s = cell.data.read().await;
+        if matches!(s.status, Status::Running | Status::WaitingPermission) {
+            return err(StatusCode::CONFLICT, "session is busy — pause it first (nothing is overwritten)");
+        }
+    }
+    {
+        let mut s = cell.data.write().await;
+        s.cancel = false;
+        s.status = Status::Running;
+        let msg = crate::engine::session::Msg::user(body.text);
+        s.messages.push(msg.clone());
+        s.touch();
+        cell.log_msg(&msg);
+        cell.emit(json!({"type": "message", "msg": msg}));
+        cell.log_status(&s.status);
+        cell.emit(json!({"type": "status", "status": s.status.clone()}));
+    }
+    if !state.start_engine(Arc::clone(&cell)) {
+        return err(StatusCode::CONFLICT, "engine is still stopping — retry in a moment");
+    }
+    Json(json!({"ok": true})).into_response()
+}
+
+async fn pause(St(state): St<Arc<AppState>>, AxPath(id): AxPath<String>) -> Response {
+    let Some(cell) = state.get(&id).await else {
+        return err(StatusCode::NOT_FOUND, &format!("no session {id}"));
+    };
+    {
+        let mut s = cell.data.write().await;
+        s.cancel = true;
+        if matches!(s.status, Status::Running | Status::WaitingPermission) {
+            s.status = Status::Paused {
+                reason: "paused by operator".into(),
+            };
+            s.pending = None;
+        }
+        s.touch();
+        cell.log_status(&s.status);
+        cell.emit(json!({"type": "status", "status": s.status.clone()}));
+    }
+    // Wake a stream-in-flight or a permission wait so the loop can stop.
+    cell.wake.notify_one();
+    Json(json!({"ok": true})).into_response()
+}
+
+async fn resume(St(state): St<Arc<AppState>>, AxPath(id): AxPath<String>) -> Response {
+    let Some(cell) = state.load_from_disk(&id).await else {
+        return err(StatusCode::NOT_FOUND, &format!("no session {id}"));
+    };
+    {
+        let mut s = cell.data.write().await;
+        if matches!(s.status, Status::Running | Status::WaitingPermission) {
+            return err(StatusCode::CONFLICT, "session is already running");
+        }
+        s.cancel = false;
+        s.status = Status::Running;
+        s.touch();
+        cell.log_status(&s.status);
+        cell.emit(json!({"type": "status", "status": s.status.clone()}));
+    }
+    if !state.start_engine(Arc::clone(&cell)) {
+        return err(StatusCode::CONFLICT, "engine is still stopping — retry in a moment");
+    }
+    Json(json!({"ok": true})).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Permission modal (§7.4): allow-once · always · deny
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct PermissionBody {
+    session_id: String,
+    call_id: String,
+    decision: String, // allow-once | always | deny
+}
+
+async fn permission(St(state): St<Arc<AppState>>, Json(body): Json<PermissionBody>) -> Response {
+    if !["allow-once", "always", "deny"].contains(&body.decision.as_str()) {
+        return err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "decision must be allow-once | always | deny",
+        );
+    }
+    let Some(cell) = state.get(&body.session_id).await else {
+        return err(StatusCode::NOT_FOUND, "no such session");
+    };
+    {
+        let mut s = cell.data.write().await;
+        let Some(pending) = s.pending.clone() else {
+            return err(StatusCode::CONFLICT, "no permission pending (nothing to decide — no silent no-op)");
+        };
+        if pending.call_id != body.call_id {
+            return err(
+                StatusCode::CONFLICT,
+                &format!("call_id mismatch: pending {} got {}", pending.call_id, body.call_id),
+            );
+        }
+        s.decision = Some(body.decision.clone());
+    }
+    cell.wake.notify_one();
+    (StatusCode::ACCEPTED, Json(json!({"ok": true}))).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Events (SSE)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct EventsQ {
+    session: Option<String>,
+}
+
+async fn events(
+    St(state): St<Arc<AppState>>,
+    Query(q): Query<EventsQ>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let rx = match q.session {
+        Some(sid) => match state.get(&sid).await {
+            Some(cell) => cell.events.subscribe(),
+            None => {
+                // No live cell — fall back to a one-shot notice on the global
+                // bus so the stream is never silently empty.
+                state.global_events.subscribe()
+            }
+        },
+        None => state.global_events.subscribe(),
+    };
+    let stream = stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(v) => {
+                    let data = v.to_string();
+                    if data.len() > 512_000 {
+                        continue; // never ship a megabyte frame
+                    }
+                    return Some((Ok(Event::default().data(data)), rx));
+                }
+                Err(broadcast_err::Lagged(_)) => continue,
+                Err(broadcast_err::Closed) => return None,
+            }
+        }
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+use tokio::sync::broadcast::error::RecvError as broadcast_err;
+
+// ---------------------------------------------------------------------------
+// Checkpoints (§6.3)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct CheckpointQ {
+    session: String,
+}
+
+async fn checkpoints(St(state): St<Arc<AppState>>, Query(q): Query<CheckpointQ>) -> Json<Value> {
+    let list = crate::tools::fs_tx::list_checkpoints(&state.config.checkpoints_dir(), &q.session);
+    Json(json!({"session": q.session, "checkpoints": list}))
+}
+
+#[derive(Deserialize)]
+struct RestoreBody {
+    session: String,
+    n: u64,
+}
+
+async fn restore(St(state): St<Arc<AppState>>, Json(body): Json<RestoreBody>) -> Response {
+    match crate::tools::fs_tx::restore_checkpoint(
+        &state.config.checkpoints_dir(),
+        &body.session,
+        body.n,
+    ) {
+        Ok(msg) => {
+            state.ring.push("info", "checkpoint", msg.clone());
+            state.emit_global(json!({"type": "checkpoint.restored", "session": body.session, "n": body.n}));
+            Json(json!({"ok": true, "message": msg})).into_response()
+        }
+        Err(e) => err(StatusCode::UNPROCESSABLE_ENTITY, &e.0),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics (§9)
+// ---------------------------------------------------------------------------
+
+async fn diagnostics(St(state): St<Arc<AppState>>) -> Json<Value> {
+    let bridge = state.bridge.read().await.clone();
+    Json(json!({
+        "ring": state.ring.entries(),
+        "bridge": bridge,
+        "uptime_secs": crate::engine::session::now().saturating_sub(state.started),
+    }))
+}
+
+async fn diag_dump(St(state): St<Arc<AppState>>) -> Response {
+    match state.ring.dump(&state.config.diagnostics_dir()) {
+        Ok(path) => Json(json!({"ok": true, "path": path.display().to_string()})).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Calibration (§5.2): operator-triggered, sends no messages — it only reads
+// the live DOM and saves the selectors the runtime will use.
+// ---------------------------------------------------------------------------
+
+async fn calibrate(St(state): St<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+    let (status, text) = match crate::http::post(
+        &format!("http://127.0.0.1:{}", state.config.bridge_port),
+        "/calibrate",
+        &body.to_string(),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return err(StatusCode::BAD_GATEWAY, &format!("bridge unreachable: {}", e.0)),
+    };
+    if status == 200 {
+        if let Ok(v) = serde_json::from_str::<Value>(&text) {
+            if let Some(sel) = v.get("selectors") {
+                let path = state.config.selectors_file();
+                if std::fs::create_dir_all(&state.config.data_dir).is_ok()
+                    && std::fs::write(&path, serde_json::to_string_pretty(sel).unwrap_or_default()).is_ok()
+                {
+                    state
+                        .ring
+                        .push("info", "calibrate", format!("selectors saved to {}", path.display()));
+                    state.emit_global(json!({"type": "calibrated", "path": path.display().to_string()}));
+                }
+            }
+        }
+    }
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(text))
+        .unwrap_or_else(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"))
+}
+
+// ---------------------------------------------------------------------------
+// Built UI (§3) — dependency-free static file serving with path containment.
+// ---------------------------------------------------------------------------
+
+async fn ui_root(St(state): St<Arc<AppState>>) -> Response {
+    serve_ui(&state.config.ui_dir, "")
+}
+
+async fn ui_file(St(state): St<Arc<AppState>>, AxPath(path): AxPath<String>) -> Response {
+    serve_ui(&state.config.ui_dir, &path)
+}
+
+fn serve_ui(ui_dir: &PathBuf, rel: &str) -> Response {
+    let rel = rel.trim_start_matches('/');
+    if rel.contains('\0') {
+        return err(StatusCode::BAD_REQUEST, "bad path");
+    }
+    let base = match std::fs::canonicalize(ui_dir) {
+        Ok(b) => b,
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "UI bundle not found next to forge-runtime — rebuild the app (FORGE_UI_DIR points nowhere)",
+            )
+                .into_response();
+        }
+    };
+    let target = if rel.is_empty() {
+        base.join("index.html")
+    } else {
+        base.join(rel)
+    };
+    // Containment: canonicalize the deepest existing part (file must exist).
+    let real = match std::fs::canonicalize(&target) {
+        Ok(t) => t,
+        Err(_) => return err(StatusCode::NOT_FOUND, "not found"),
+    };
+    if !real.starts_with(&base) {
+        return err(StatusCode::FORBIDDEN, "path escapes ui root");
+    }
+    let bytes = match std::fs::read(&real) {
+        Ok(b) => b,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let ext = real
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let ctype = match ext.as_str() {
+        "html" => "text/html; charset=utf-8",
+        "js" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "woff2" => "font/woff2",
+        "json" => "application/json",
+        "map" => "application/json",
+        "ico" => "image/x-icon",
+        _ => "application/octet-stream",
+    };
+    let cache = if ext == "html" || rel.is_empty() {
+        "no-store"
+    } else {
+        "public, max-age=31536000, immutable"
+    };
+    Response::builder()
+        .header(header::CONTENT_TYPE, ctype)
+        .header(header::CACHE_CONTROL, cache)
+        .body(axum::body::Body::from(bytes))
+        .unwrap_or_else(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"))
+}
+
+#[allow(dead_code)]
+fn _uri_placeholder(_: Uri) {}
