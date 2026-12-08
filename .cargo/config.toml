@@ -1,0 +1,5 @@
+# Ship self-contained Windows binaries: a missing VC redist must never be
+# able to silently kill the runtime (v1.0.0 field report). Stable-cargo
+# alternative to [profile.*.rustflags] (that feature needs nightly).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
