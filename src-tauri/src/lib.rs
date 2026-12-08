@@ -152,11 +152,15 @@ pub fn run() {
             if let tauri::WindowEvent::Destroyed = event {
                 // Take the whole chain down with the window: runtime kills its
                 // bridge child on shutdown; Chrome follows the bridge.
-                let state = window.app_handle().state::<RuntimeState>();
-                if let Ok(mut slot) = state.child.lock() {
-                    if let Some(mut child) = slot.take() {
-                        let _ = child.kill();
-                    }
+                let handle = window.app_handle().clone();
+                let state = handle.state::<RuntimeState>();
+                let child = state
+                    .child
+                    .lock()
+                    .ok()
+                    .and_then(|mut slot| slot.take());
+                if let Some(mut child) = child {
+                    let _ = child.kill();
                 }
             }
         })
