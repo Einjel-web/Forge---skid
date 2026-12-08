@@ -21,9 +21,9 @@ import {
   probeLogin,
   type CandidateProbe,
 } from '../src/browser';
-import { CANDIDATES, SELECTOR_KEYS, SEL, isPlaceholder, type SelectorKey } from '../src/selectors';
+import { selectorsPath } from '../src/paths';
+import { CANDIDATES, SELECTOR_KEYS, isPlaceholder, loadSel, type SelectorKey } from '../src/selectors';
 import {
-  SELECTORS_PATH,
   applyConfidentSuggestions,
   currentLiteral,
   formatSuggestion,
@@ -43,7 +43,7 @@ function printCandidates(key: SelectorKey, probes: CandidateProbe[]): void {
   }
 }
 
-async function main(): Promise<void> {
+export async function runInspect(): Promise<void> {
   const fill = process.argv.includes('--fill');
 
   console.log('inspect — M0 selector fill helper (zero messages sent to LMArena)\n');
@@ -68,13 +68,14 @@ async function main(): Promise<void> {
 
     console.log('\nCandidate table per SEL field (confidence · matches):\n');
     const suggestions = new Map<SelectorKey, Suggestion>();
+    const sel = loadSel();
 
     for (const key of SELECTOR_KEYS) {
       const probes = await probeCandidates(browser.page, key);
       const s = pickSuggestion(probes, key);
       suggestions.set(key, s);
-      const value = SEL[key];
-      const state = isPlaceholder(value) ? 'placeholder' : String(value);
+      const value = sel[key];
+      const state = value === null ? 'null (absent)' : isPlaceholder(value) ? 'placeholder' : String(value);
       console.log(`  ${key}  [current: ${state}]`);
       printCandidates(key, probes);
       console.log(`      suggestion: ${formatSuggestion(s)}\n`);
@@ -99,12 +100,15 @@ async function main(): Promise<void> {
       console.log('Nothing confident to apply — every remaining field needs a manual look.');
     }
 
-    // The in-memory SEL is stale after a write — read the file back for truth.
-    const sourceAfter = readFileSync(SELECTORS_PATH, 'utf8');
-    const left = SELECTOR_KEYS.filter((k) => {
-      const raw = currentLiteral(sourceAfter, k);
-      return raw !== undefined && raw.startsWith("'TODO");
-    });
+    // The in-memory map is stale after a write — read the file back for truth.
+    const sp = selectorsPath();
+    const sourceAfter = sp ? readFileSync(sp, 'utf8') : null;
+    const left = sourceAfter
+      ? SELECTOR_KEYS.filter((k) => {
+          const raw = currentLiteral(sourceAfter, k);
+          return raw !== undefined && raw.startsWith("'TODO");
+        })
+      : [];
     if (left.length > 0) {
       console.log('\nStill placeholders (edit src/selectors.ts by hand, guided by the table above):');
       for (const k of left) {
@@ -117,7 +121,20 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((e) => {
-  console.error(`inspect failed: ${e instanceof Error ? e.message : String(e)}`);
-  process.exit(1);
-});
+/** True when this file is the process entry (tsx scripts/inspect.ts), not an import. */
+function invokedDirectly(): boolean {
+  const entry = process.argv[1] ?? '';
+  if (entry.endsWith('inspect.ts') || entry.endsWith('inspect.js')) return true;
+  try {
+    return typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module;
+  } catch {
+    return false;
+  }
+}
+
+if (invokedDirectly()) {
+  runInspect().catch((e) => {
+    console.error(`inspect failed: ${e instanceof Error ? e.message : String(e)}`);
+    process.exit(1);
+  });
+}

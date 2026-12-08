@@ -1,0 +1,77 @@
+name: release
+
+# Builds the single-file Windows executable (Node SEA) and attaches it to a
+# GitHub Release for the pushed tag. Re-runs are idempotent: the release is
+# created if missing, assets uploaded with --clobber.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-exe:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install pnpm
+        shell: bash
+        run: npm install -g pnpm@10
+
+      - name: Install dependencies
+        shell: bash
+        run: pnpm install
+
+      - name: Gates — forbidden strings · typecheck · selftest
+        shell: bash
+        run: |
+          node ci/grep-forbidden.mjs
+          pnpm -C arena-bridge run typecheck
+          pnpm -C arena-bridge run test
+
+      - name: Build single-file exe (Node SEA)
+        shell: bash
+        run: pnpm -C arena-bridge run build:sea
+
+      - name: Smoke-test the exe
+        shell: bash
+        run: |
+          ./arena-bridge/dist/forge-bridge.exe --help
+          ./arena-bridge/dist/forge-bridge.exe version
+          ./arena-bridge/dist/forge-bridge.exe selftest
+
+      - name: Package release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          ASSET="forge-bridge-win64-${TAG}.exe"
+          mv "arena-bridge/dist/forge-bridge.exe" "$ASSET"
+          sha256sum "$ASSET" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -la "$ASSET"
+
+      - name: Create GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          ASSET="forge-bridge-win64-${TAG}.exe"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET" SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" "$ASSET" SHA256SUMS.txt \
+              --title "FORGE ${TAG} — arena-bridge CLI (Windows x64)" \
+              --notes-file .github/release-notes.md
+          fi

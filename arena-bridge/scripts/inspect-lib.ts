@@ -6,9 +6,9 @@
  */
 
 import { readFileSync, writeFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import type { Page } from 'playwright';
 import { probeCandidates, type CandidateProbe } from '../src/browser';
+import { selectorsPath } from '../src/paths';
 import {
   ABSENCE_OK,
   CANDIDATES,
@@ -18,7 +18,16 @@ import {
   type SelectorValue,
 } from '../src/selectors';
 
-export const SELECTORS_PATH = fileURLToPath(new URL('../src/selectors.ts', import.meta.url));
+/** The on-disk selectors file, or a precise error — never a silent no-op. */
+export function requireSelectorsPath(): string {
+  const path = selectorsPath();
+  if (!path) {
+    throw new Error(
+      'src/selectors.ts not found — run inside a FORGE checkout, or set FORGE_SELECTORS_PATH to its absolute path',
+    );
+  }
+  return path;
+}
 
 export type Suggestion =
   | { kind: 'css'; css: string; confidence: 'high' | 'medium' | 'low'; unique: boolean; count: number }
@@ -83,7 +92,8 @@ function setSelectorValue(source: string, key: SelectorKey, literal: string): st
  * Existing answers are never touched. Returns what was applied.
  */
 export async function applyConfidentSuggestions(page: Page): Promise<string[]> {
-  const source = readFileSync(SELECTORS_PATH, 'utf8');
+  const path = requireSelectorsPath();
+  const source = readFileSync(path, 'utf8');
   let updated = source;
   const applied: string[] = [];
 
@@ -103,7 +113,7 @@ export async function applyConfidentSuggestions(page: Page): Promise<string[]> {
     }
   }
 
-  if (applied.length > 0) writeFileSync(SELECTORS_PATH, updated, 'utf8');
+  if (applied.length > 0) writeFileSync(path, updated, 'utf8');
   return applied;
 }
 

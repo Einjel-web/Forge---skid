@@ -20,8 +20,7 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { dirname } from 'node:path';
 import {
   ARENA_ORIGIN,
   BridgeLaunchError,
@@ -43,13 +42,9 @@ import {
   parseBaseline,
   serializeBaseline,
 } from '../src/fingerprint';
-import { SEL, SELECTOR_KEYS, gateStatus, isPlaceholder } from '../src/selectors';
+import { baselinePath, benchmarkPath, diagnosticsRoot } from '../src/paths';
+import { SELECTOR_KEYS, gateStatus, isPlaceholder, loadSel } from '../src/selectors';
 import { applyConfidentSuggestions, pickSuggestion } from './inspect-lib';
-
-const HERE = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = join(HERE, '..', '..');
-const BASELINE_PATH = join(HERE, '..', 'baseline', 'fingerprint.json');
-const BENCHMARK_PATH = join(REPO_ROOT, 'BENCHMARK.md');
 
 type StepResult = { id: string; label: string; pass: boolean; detail: string };
 const steps: StepResult[] = [];
@@ -64,7 +59,7 @@ function banner(text: string): void {
   console.log(`\n${'─'.repeat(66)}\n${text}\n${'─'.repeat(66)}`);
 }
 
-async function main(): Promise<number> {
+export async function runVerify(): Promise<number> {
   const fillFirst = process.argv.includes('--fill');
   const updateBaseline = process.argv.includes('--update-baseline');
 
@@ -93,7 +88,7 @@ async function main(): Promise<number> {
     }
     if (!login.state) {
       record('login', 'login state', false, `still logged out after wait (${login.method}: ${login.details})`);
-      console.log('Log into lmarena.ai in the Chrome window, then re-run npm run verify.');
+      console.log('Log into lmarena.ai in the Chrome window, then re-run verify.');
       return report(false);
     }
     const firstMethod = login.method;
@@ -110,7 +105,7 @@ async function main(): Promise<number> {
       `first: ${firstMethod} · after relaunch: ${again.method} (${again.details})`,
     );
     if (!again.state) {
-      const dump = await dumpOnFailure({ root: REPO_ROOT, reason: 'm0-login-not-persistent', page: browser.page });
+      const dump = await dumpOnFailure({ root: diagnosticsRoot(), reason: 'm0-login-not-persistent', page: browser.page });
       console.log(`  diagnostics: ${dump.ok ? dump.dir : 'dump failed'}`);
       return report(false);
     }
@@ -122,12 +117,13 @@ async function main(): Promise<number> {
 
     // ---------------------------------------------------------------- step 2
     banner('Step 2/6 · selectors — every field matches the live DOM');
-    const status = gateStatus();
+    const sel = loadSel();
+    const status = gateStatus(sel);
     const mismatches: string[] = [];
     const placeholderSuggestions: string[] = [];
 
     for (const key of SELECTOR_KEYS) {
-      const value = SEL[key];
+      const value = sel[key];
       if (isPlaceholder(value)) {
         const probes = await probeCandidates(browser.page, key);
         const s = pickSuggestion(probes, key);
@@ -182,7 +178,7 @@ async function main(): Promise<number> {
 
     if (!selectorPass) {
       const dump = await dumpOnFailure({
-        root: REPO_ROOT,
+        root: diagnosticsRoot(),
         reason: 'm0-selector-gate',
         page: browser.page,
         extra: { placeholders: status.placeholders, mismatches },
@@ -204,7 +200,7 @@ async function main(): Promise<number> {
     }
     record('chat-force', 'chat mode forced 5×', chatPass, chatDetails.join('\n      '));
     if (!chatPass) {
-      await dumpOnFailure({ root: REPO_ROOT, reason: 'm0-chat-force', page: browser.page, extra: { chatDetails } });
+      await dumpOnFailure({ root: diagnosticsRoot(), reason: 'm0-chat-force', page: browser.page, extra: { chatDetails } });
     }
 
     // ---------------------------------------------------------------- step 4
@@ -236,13 +232,14 @@ async function main(): Promise<number> {
     const hash = hashFingerprint(fp);
     let fpPass = true;
     let fpDetail = '';
-    if (!existsSync(BASELINE_PATH) || updateBaseline) {
-      const isNew = !existsSync(BASELINE_PATH);
-      mkdirSync(dirname(BASELINE_PATH), { recursive: true });
-      writeFileSync(BASELINE_PATH, serializeBaseline(fp), 'utf8');
+    const baselineFile = baselinePath();
+    if (!existsSync(baselineFile) || updateBaseline) {
+      const isNew = !existsSync(baselineFile);
+      mkdirSync(dirname(baselineFile), { recursive: true });
+      writeFileSync(baselineFile, serializeBaseline(fp), 'utf8');
       fpDetail = `${isNew ? 'created' : 'rewritten (--update-baseline)'} · sha256 ${hash} · ${fp.elements.length} elements`;
     } else {
-      const baseline = parseBaseline(readFileSync(BASELINE_PATH, 'utf8'));
+      const baseline = parseBaseline(readFileSync(baselineFile, 'utf8'));
       const diff = diffFingerprints(baseline.fingerprint, fp);
       if (diff.same) {
         fpDetail = `matches baseline · sha256 ${hash}`;
@@ -250,7 +247,7 @@ async function main(): Promise<number> {
         fpPass = false;
         fpDetail = `DRIFT vs baseline ${baseline.hash.slice(0, 12)} → ${hash.slice(0, 12)}:\n      ${diff.lines.join('\n      ')}\n      If the UI change is expected: review, then npm run verify -- --update-baseline`;
         await dumpOnFailure({
-          root: REPO_ROOT,
+          root: diagnosticsRoot(),
           reason: 'm0-fingerprint-drift',
           page: browser.page,
           fingerprintDiff: diff.lines,
@@ -260,14 +257,22 @@ async function main(): Promise<number> {
     record('fingerprint', 'fingerprint baseline', fpPass, fpDetail);
 
     const allPass = steps.every((s) => s.pass);
-    if (allPass) writeBenchmark({ agentExists: agent.exists, agentEvidence, limit, loginMethod: firstMethod, hash });
-    return report(allPass, allPass);
+    let benchmarkNote = '';
+    if (allPass) {
+      const bp = benchmarkPath();
+      if (bp) {
+        writeBenchmark(bp, { agentExists: agent.exists, agentEvidence, limit, loginMethod: firstMethod, hash });
+      } else {
+        benchmarkNote = 'note: not inside a FORGE checkout — BENCHMARK.md not written (results printed above)';
+      }
+    }
+    return report(allPass, allPass, benchmarkNote);
   } finally {
     await browser.close().catch(() => undefined);
   }
 }
 
-function report(allPass: boolean, benchmarkWritten = false): number {
+function report(allPass: boolean, benchmarkWritten = false, note = ''): number {
   banner(allPass ? 'M0 GATE: PASS' : 'M0 GATE: FAIL');
   for (const s of steps) console.log(`  ${s.pass ? '✓' : '✗'} ${s.id.padEnd(16)} ${s.label}`);
   if (!allPass) {
@@ -276,11 +281,14 @@ function report(allPass: boolean, benchmarkWritten = false): number {
     return 1;
   }
   if (benchmarkWritten) console.log('\nBENCHMARK.md updated with measured values.');
+  if (note) console.log(`\n${note}`);
   console.log('M0 complete — M1 may start.');
   return 0;
 }
 
-function writeBenchmark(r: {
+function writeBenchmark(
+  path: string,
+  r: {
   agentExists: boolean;
   agentEvidence: string;
   limit: InputLimit;
@@ -306,19 +314,32 @@ function writeBenchmark(r: {
     '',
   ].join('\n');
 
-  const header = existsSync(BENCHMARK_PATH)
-    ? readFileSync(BENCHMARK_PATH, 'utf8')
+  const header = existsSync(path)
+    ? readFileSync(path, 'utf8')
     : '# BENCHMARK\n\nMeasured values only — written by `arena-bridge/scripts/verify.ts`. Nothing here is assumed.\n';
 
   // Replace a previous M0 section if one exists (re-runs stay current).
   const withoutOld = header.replace(/\n## M0 — [^\n]*\n[\s\S]*?(?=\n## |\n*$)/, '\n');
-  writeFileSync(BENCHMARK_PATH, withoutOld.trimEnd() + '\n' + section, 'utf8');
+  writeFileSync(path, withoutOld.trimEnd() + '\n' + section, 'utf8');
 }
 
-main()
-  .then((code) => process.exit(code))
-  .catch((e) => {
-    console.error(`verify crashed: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
-    console.error('This is a FORGE bug, not a LMArena state — the failure is observable; fix and re-run.');
-    process.exit(1);
-  });
+/** True when this file is the process entry (tsx scripts/verify.ts), not an import. */
+function invokedDirectly(): boolean {
+  const entry = process.argv[1] ?? '';
+  if (entry.endsWith('verify.ts') || entry.endsWith('verify.js')) return true;
+  try {
+    return typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module;
+  } catch {
+    return false;
+  }
+}
+
+if (invokedDirectly()) {
+  runVerify()
+    .then((code) => process.exit(code))
+    .catch((e) => {
+      console.error(`verify crashed: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+      console.error('This is a FORGE bug, not a LMArena state — the failure is observable; fix and re-run.');
+      process.exit(1);
+    });
+}

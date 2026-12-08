@@ -44,7 +44,28 @@ previous gate passes (§10).
 `BENCHMARK.md` is written by the verify gate with measured values only — it does not
 exist until the first green run.
 
-## Quickstart (M0)
+## Releases — prebuilt Windows exe
+
+Every `v*` tag builds a single-file executable on CI (`windows-latest`, Node SEA)
+and attaches it to a GitHub Release:
+
+- **Download:** https://github.com/Einjel-web/Forge---skid/releases
+- Asset: `forge-bridge-win64-<tag>.exe` (+ `SHA256SUMS.txt`)
+
+```powershell
+.\forge-bridge-win64-v0.1.0.exe --help
+.\forge-bridge-win64-v0.1.0.exe selftest     # pure-logic tests, no browser
+.\forge-bridge-win64-v0.1.0.exe verify       # the M0 gate (opens Chrome)
+```
+
+The exe embeds the bridge as it existed at the tag. Inside a source checkout it
+re-reads `src/selectors.ts` and writes `BENCHMARK.md` / `.diagnostics/` there;
+outside a checkout those land next to the working directory under `.forge/`.
+Requirements are the same as below: Google Chrome, an LMArena account, Chrome
+closed while `verify` runs. The build is reproducible from the tag — the
+workflow is `.github/workflows/release.yml`.
+
+## Quickstart (M0, from source)
 
 Prerequisites:
 

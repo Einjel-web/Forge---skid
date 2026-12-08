@@ -37,6 +37,55 @@ export const SELECTOR_KEYS = Object.keys(SEL) as SelectorKey[];
 
 const PLACEHOLDER_PREFIX = 'TODO(M0):';
 
+// ---------------------------------------------------------------------------
+// Disk load — the packaged exe embeds a snapshot of SEL, but inside a checkout
+// the on-disk file is the truth (inspect --fill writes it; verify re-reads it).
+// ---------------------------------------------------------------------------
+
+import { readFileSync } from 'node:fs';
+import { selectorsPath } from './paths';
+
+const warnOnceCache = new Set<string>();
+
+function warnOnce(key: string, message: string): void {
+  if (warnOnceCache.has(key)) return;
+  warnOnceCache.add(key);
+  console.warn(`selectors: ${message}`);
+}
+
+/** Read the on-disk selectors file into a map; fall back to the bundled snapshot. */
+export function loadSel(): SelectorMap {
+  const path = selectorsPath();
+  if (!path) return { ...SEL };
+  try {
+    const source = readFileSync(path, 'utf8');
+    const out = {} as SelectorMap;
+    const missing: SelectorKey[] = [];
+    for (const key of SELECTOR_KEYS) {
+      const raw = source.match(new RegExp(`^\\s*${key}:\\s*('[^']*'|null)`, 'm'))?.[1];
+      if (raw === undefined) {
+        missing.push(key);
+        out[key] = SEL[key];
+      } else if (raw === 'null') {
+        out[key] = null;
+      } else {
+        const m = raw.match(/^'(.*)'$/);
+        out[key] = m ? m[1] : SEL[key];
+      }
+    }
+    if (missing.length > 0) {
+      warnOnce('missing', `${path} is missing keys (${missing.join(', ')}) — bundled values used for those`);
+    }
+    return out;
+  } catch (e) {
+    warnOnce(
+      'unreadable',
+      `could not read ${path} (${e instanceof Error ? e.message : String(e)}) — bundled snapshot used`,
+    );
+    return { ...SEL };
+  }
+}
+
 export function isPlaceholder(value: SelectorValue): boolean {
   return typeof value === 'string' && value.startsWith(PLACEHOLDER_PREFIX);
 }
@@ -63,9 +112,9 @@ export function partition(values: SelectorMap): {
   return { filled, placeholders, absent };
 }
 
-/** Live gate status of the checked-in SEL. */
-export function gateStatus(): ReturnType<typeof partition> {
-  return partition(SEL);
+/** Gate status of the live selector map (on-disk file when present, else bundled). */
+export function gateStatus(map: SelectorMap = loadSel()): ReturnType<typeof partition> {
+  return partition(map);
 }
 
 // ---------------------------------------------------------------------------
