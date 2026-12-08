@@ -1,65 +1,60 @@
-## FORGE — arena-bridge CLI (Windows x64)
+# FORGE v1.0.0 — the full desktop app
 
-Single-file executable of the FORGE arena-bridge at **milestone M0**. Built by CI
-from the tagged source; SHA-256 in `SHA256SUMS.txt`.
+LMArena decides, FORGE writes. This release is the complete build: planner
+bridge, local runtime engine, and the desktop shell — assembled end to end by
+CI with every gate green.
 
-### What it does
+## What's in the box
 
-| command | effect |
-|---|---|
-| `forge-bridge verify [--fill]` | The M0 gate: launches your installed Google Chrome with your real profile, proves the LMArena login survives a fresh open, checks every DOM selector against the live page, forces chat mode 5× (battle guard), measures the input limit client-side — **zero messages sent** — records Agent Mode evidence, maintains the fingerprint baseline. |
-| `forge-bridge inspect [--fill]` | Candidate selector table for every `SEL.*` field, read from the live page; `--fill` writes high-confidence, exactly-one matches into `src/selectors.ts` of a source checkout. |
-| `forge-bridge selftest` | Pure-logic tests — no browser, no network. |
+| Artifact | What it is |
+| --- | --- |
+| `FORGE-Setup-v1.0.0.exe` | NSIS installer (per-user) — installs the desktop app |
+| `FORGE-portable-v1.0.0.zip` | Portable folder: `forge.exe`, `forge-runtime.exe`, `forge-bridge.exe`, `ui/`, README |
+| `forge-bridge-win64-v1.0.0.exe` | Standalone bridge only (for terminal workflows) |
+| `SHA256SUMS.txt` | Hashes for every artifact |
 
-### Requirements
+## What it does
 
-- Windows 10/11 x64
-- Google Chrome installed (the bridge drives your real Chrome, `channel:'chrome'`)
-- An LMArena account you can log into
-- Close your own Chrome before `verify` — a browser profile cannot be open in two browsers at once
+- **Planner** — `forge-bridge.exe` drives your own LMArena chat session with
+  Playwright. One grammar, one queue, one throttle; replies are parsed
+  strictly (`tool` fence or `DONE:`), with a repair budget before pausing.
+- **Runtime** — `forge-runtime.exe` is the local server on
+  `127.0.0.1:20141`: the turn loop, 14 tools, permission gate (four modes +
+  a never-bypassed catastrophic blocklist), transactional file edits
+  (match-once → checkpoint → atomic write → SHA-256 verify), session logs,
+  diagnostics ring, `doctor`.
+- **Desktop app** — `forge.exe` (Tauri) opens the interface at
+  `http://127.0.0.1:20141/ui`: transcript with live streaming, permission
+  modal with diffs, command palette (Ctrl+K), Esc to pause, settings with
+  **Calibrate** (fills selectors from your live DOM — no messages sent) and
+  Diagnostics.
+- **Browser mode** — the same UI runs from any browser at
+  `http://127.0.0.1:20141/ui` without installing anything.
 
-### Risk disclosure (same as the README)
+## First run
 
-LMArena is a third-party service. Automating it may violate its terms of service
-and can get your account terminated. Files you open in a workspace are sent as
-text to the model — they leave your machine. FORGE contains **no detection
-evasion of any kind**: no stealth, no webdriver-flag overrides, no fingerprint
-mutation, no CAPTCHA solving. LMArena UI changes, outages, and account risk are
-outside FORGE's control — when they happen, FORGE pauses with an observable
-reason and a resume path; it never corrupts state and never falls back to
-another provider.
+1. Install Chrome and log into LMArena once in the FORGE Chrome window.
+2. Start `forge.exe` (or run `forge-runtime.exe` and open `/ui`).
+3. Settings → **Calibrate selectors** — reads your live page, saves them.
+4. New task → approve the first edit when the modal appears.
 
-### Scope, honestly
+## Honest limitations
 
-This release is the **M0 bridge tooling only**: browser lifecycle, selector
-fill loop, fingerprinting, diagnostics, and the verify gate. There is no desktop
-GUI, no engine runtime, and no chat server yet — those ship with later
-milestones, each gated on the previous one. Source for this exact build is the
-tag attached to this release.
+- Live LMArena verification runs on your machine (this build cannot be
+  exercised against the site from CI); `forge doctor` and the diagnostics
+  ring show every failure.
+- WebFetch is HTTP-only in this build; WebSearch reports "no backend"
+  explicitly rather than pretending.
+- Agent Mode is refused with an exact error until a live probe proves the
+  affordance exists.
+- No stealth, no webdriver masking, no CAPTCHA solving — automation may be
+  against LMArena's terms; your account, your call. See the README risk
+  note.
 
-### Troubleshooting (v0.1.1)
+## Verify your download
 
-**v0.1.1 fixes the most common one:** double-clicking the exe used to print the
-help text into a console window that closed immediately — it looked like a
-crash. The window now stays open (press Enter to close), and any fatal error
-prints `forge-bridge crashed (…): …` with the stack instead of vanishing.
-Scripted runs (pipes, CI) are unaffected. `FORGE_NO_PAUSE=1` disables the wait.
-
-If it still fails on your machine, run it **from a terminal** so the output
-persists, and check these:
-
-| symptom | cause | fix |
-|---|---|---|
-| "Windows protected your PC" dialog | the binary is unsigned (SmartScreen reputation) | More info → Run anyway. The source is the tag on this release; rebuild with the workflow if you prefer. |
-| `vcruntime140.dll` / `0xc0000135` / "unable to start correctly" | missing Visual C++ x64 runtime | install the "Microsoft Visual C++ 2015–2022 Redistributable (x64)" |
-| antivirus quarantines the file | unsigned single-file executables trip heuristic scanners | restore/allowlist it; the exe makes no network calls except `verify`/`inspect` against lmarena.ai |
-| help prints but `selftest` fails | corrupted download | re-download; compare `SHA256SUMS.txt` with `certutil -hashfile <file> SHA256` |
-| anything else | — | run `.\forge-bridge-win64-v0.1.1.exe selftest` in a terminal and keep the exact output |
-
-### Verify your download
-
-```
-certutil -hashfile forge-bridge-win64-v0.1.1.exe SHA256
+```text
+certutil -hashfile FORGE-Setup-v1.0.0.exe SHA256
 ```
 
-Compare against `SHA256SUMS.txt`.
+Compare with `SHA256SUMS.txt` from this release.
