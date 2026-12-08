@@ -63,30 +63,62 @@ pub fn decode(bytes: &[u8]) -> Result<(String, Enc), TxError> {
     let text = match enc {
         Enc::Utf8 | Enc::Utf8Bom => String::from_utf8(body.to_vec())
             .map_err(|_| TxError("file is not valid UTF-8 — refusing to guess an encoding".into()))?,
-        Enc::Utf16Le => encoding_rs::UTF_16LE.decode(body).0.into_owned(),
-        Enc::Utf16Be => encoding_rs::UTF_16BE.decode(body).0.into_owned(),
+        Enc::Utf16Le => decode_utf16(body, true)?,
+        Enc::Utf16Be => decode_utf16(body, false)?,
     };
     Ok((text, enc))
 }
 
-pub fn encode(text: &str, enc: Enc) -> Vec<u8> {
+/// Hand-rolled UTF-16 (spec §3 allows encoding_rs *or equivalent*): explicit
+/// code-unit loops keep the roundtrip deterministic and testable.
+fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String, TxError> {
+    if bytes.len() % 2 != 0 {
+        return Err(TxError("UTF-16 content has an odd byte length".into()));
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| {
+            if little_endian {
+                u16::from_le_bytes([c[0], c[1]])
+            } else {
+                u16::from_be_bytes([c[0], c[1]])
+            }
+        })
+        .collect();
+    String::from_utf16(&units)
+        .map_err(|_| TxError("file is not valid UTF-16 (bad surrogate pair)".into()))
+}
+
+fn encode_utf16(text: &str, little_endian: bool, with_bom: bool) -> Vec<u8> {
     let mut out = Vec::new();
-    match enc {
-        Enc::Utf8 => out.extend_from_slice(text.as_bytes()),
-        Enc::Utf8Bom => {
-            out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
-            out.extend_from_slice(text.as_bytes());
-        }
-        Enc::Utf16Le => {
+    if with_bom {
+        if little_endian {
             out.extend_from_slice(&[0xFF, 0xFE]);
-            out.extend_from_slice(&encoding_rs::UTF_16LE.encode(text).0);
-        }
-        Enc::Utf16Be => {
+        } else {
             out.extend_from_slice(&[0xFE, 0xFF]);
-            out.extend_from_slice(&encoding_rs::UTF_16BE.encode(text).0);
+        }
+    }
+    for unit in text.encode_utf16() {
+        if little_endian {
+            out.extend_from_slice(&unit.to_le_bytes());
+        } else {
+            out.extend_from_slice(&unit.to_be_bytes());
         }
     }
     out
+}
+
+pub fn encode(text: &str, enc: Enc) -> Vec<u8> {
+    match enc {
+        Enc::Utf8 => text.as_bytes().to_vec(),
+        Enc::Utf8Bom => {
+            let mut out = vec![0xEF, 0xBB, 0xBF];
+            out.extend_from_slice(text.as_bytes());
+            out
+        }
+        Enc::Utf16Le => encode_utf16(text, true, true),
+        Enc::Utf16Be => encode_utf16(text, false, true),
+    }
 }
 
 /// Detect the dominant EOL of `text` (default LF).

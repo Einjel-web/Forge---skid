@@ -26,7 +26,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis", "zip"],
+    "targets": ["nsis"],
     "resources": {
       "forge-runtime.exe": "forge-runtime.exe",
       "forge-bridge.exe": "forge-bridge.exe",
