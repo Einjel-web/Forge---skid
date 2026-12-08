@@ -48,8 +48,27 @@ jobs:
       - name: cargo check + test (runtime)
         working-directory: runtime
         run: |
-          cargo check --all-targets
-          cargo test
+          set -o pipefail
+          if ! cargo check --all-targets 2>&1 | tee /tmp/check.log; then
+            {
+              echo '### cargo check — runtime failed'
+              echo '```'
+              grep -B2 -A8 '^error' /tmp/check.log | head -n 160
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            grep -E '^error' /tmp/check.log | head -n 40 | sed 's/^/::error::/' || true
+            exit 1
+          fi
+          if ! cargo test 2>&1 | tee /tmp/test.log; then
+            {
+              echo '### cargo test — runtime failed'
+              echo '```'
+              grep -B2 -A8 -E '^(error|failures:)' /tmp/test.log | head -n 160
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            grep -E '^(error|test .* FAILED)' /tmp/test.log | head -n 40 | sed 's/^/::error::/' || true
+            exit 1
+          fi
 
   rust-windows:
     runs-on: windows-latest
@@ -78,8 +97,30 @@ jobs:
       - name: cargo check (runtime on Windows)
         working-directory: runtime
         shell: bash
-        run: cargo check --all-targets
+        run: |
+          set -o pipefail
+          if ! cargo check --all-targets 2>&1 | tee "$RUNNER_TEMP/checkw1.log"; then
+            {
+              echo '### cargo check — runtime (windows) failed'
+              echo '```'
+              grep -B2 -A8 '^error' "$RUNNER_TEMP/checkw1.log" | head -n 160
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            grep -E '^error' "$RUNNER_TEMP/checkw1.log" | head -n 40 | sed 's/^/::error::/' || true
+            exit 1
+          fi
       - name: cargo check (src-tauri)
         working-directory: src-tauri
         shell: bash
-        run: cargo check
+        run: |
+          set -o pipefail
+          if ! cargo check 2>&1 | tee "$RUNNER_TEMP/checkw2.log"; then
+            {
+              echo '### cargo check — src-tauri failed'
+              echo '```'
+              grep -B2 -A8 '^error' "$RUNNER_TEMP/checkw2.log" | head -n 200
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            grep -E '^error' "$RUNNER_TEMP/checkw2.log" | head -n 50 | sed 's/^/::error::/' || true
+            exit 1
+          fi
