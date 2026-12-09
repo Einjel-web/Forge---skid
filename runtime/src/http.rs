@@ -463,7 +463,9 @@ mod tests {
     #[test]
     fn chunked_utf8_multibyte() {
         let body = "héllo — wörld";
-        let raw = format!("{}\r\n{body}\r\n0\r\n\r\n", body.len());
+        // Chunk sizes are HEX (the test itself caught a decimal size line —
+        // the decoder was right, the fixture was wrong).
+        let raw = format!("{:x}\r\n{body}\r\n0\r\n\r\n", body.len());
         assert_eq!(decode_chunked(&raw), body);
     }
 
