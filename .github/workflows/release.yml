@@ -168,9 +168,21 @@ jobs:
             $dom = (& $edge $mode --disable-gpu --no-first-run --no-default-browser-check "--user-data-dir=$ud" --virtual-time-budget=10000 --dump-dom 'http://127.0.0.1:20141/ui/' 2>$null | Out-String)
             if ($dom -match 'Start a task') { break }
           }
-          if ($dom -notmatch 'FORGE') { Die "render gate failed: React never painted (dump length $($dom.Length))" }
-          if ($dom -notmatch 'Start a task') { Die 'render gate failed: landing screen (Start a task) missing from live DOM' }
-          if ($dom -match 'forge-watchdog') { Die 'render gate failed: watchdog overlay present — UI reported an error' }
+          if ($dom -notmatch 'Start a task') {
+            $mounted = if ($dom -match '<div id="root"><div') { 'root has children (React mounted)' } else { 'root EMPTY (React did not mount)' }
+            $wmsg = 'n/a'
+            if ($dom -match '(?s)id="forge-watchdog"[^>]*>(.*?)</div>') { $wmsg = $Matches[1] }
+            $wmsg = $wmsg -replace '\s+', ' '
+            if ($wmsg.Length -gt 700) { $wmsg = $wmsg.Substring(0, 700) }
+            Die "render gate failed: landing screen missing | $mounted | watchdog: $wmsg | dom length $($dom.Length)"
+          }
+          if ($dom -match 'forge-watchdog') {
+            $wmsg = 'n/a'
+            if ($dom -match '(?s)id="forge-watchdog"[^>]*>(.*?)</div>') { $wmsg = $Matches[1] }
+            $wmsg = $wmsg -replace '\s+', ' '
+            if ($wmsg.Length -gt 700) { $wmsg = $wmsg.Substring(0, 700) }
+            Die "render gate failed: watchdog overlay present — UI reported an error: $wmsg"
+          }
           Write-Host 'render gate: React mounted, landing screen present, watchdog silent'
 
           Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
