@@ -18,11 +18,11 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 /// Mirror of `KNOWN_TOOLS` in arena-bridge/src/tool_parse.ts (14 tools).
-/// Lockstep: `selftest.ts` pins the TS list; `local_parse` tests below pin
-/// this list against `crate::tools::class_of`.
+/// Lockstep: `selftest.ts` pins the TS list; `known_tools_all_have_classes`
+/// below pins this list against `crate::tools::class_of`.
 pub const KNOWN_TOOLS: [&str; 14] = [
-    "Bash", "Edit", "Glob", "Grep", "LS", "MultiEdit", "NotebookEdit",
-    "NotebookRead", "Read", "Task", "TodoWrite", "WebFetch", "WebSearch", "Write",
+    "Read", "Write", "Edit", "MultiEdit", "Glob", "Grep", "LS", "Bash",
+    "TodoWrite", "Task", "WebFetch", "WebSearch", "NotebookRead", "NotebookEdit",
 ];
 
 /// A reachable local OpenAI-compatible planner.
@@ -33,57 +33,114 @@ pub struct LocalPlanner {
     pub model: String,
 }
 
-/// Parse a model reply with the bridge grammar (exact mirror of `parseReply`).
+/// Complete ```tool fences: (match_start, body_start, match_end).
+/// Mirrors `/```tool[ \t]*\r?\n([\s\S]*?)```/g` (fresh scan, no state).
+fn fence_matches(text: &str) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = text[from..].find("```tool") {
+        let tag = from + rel;
+        let mut i = tag + 7;
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'\r' {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'\n' {
+            from = tag + 7;
+            continue; // fence tag requires a newline, like the TS regex
+        }
+        let body_start = i + 1;
+        let Some(close_rel) = text[body_start..].find("```") else {
+            from = tag + 7;
+            continue; // unclosed fence is not a fence
+        };
+        let match_end = body_start + close_rel + 3;
+        out.push((tag, body_start, body_start + close_rel));
+        from = match_end;
+    }
+    out
+}
+
+/// True when some line starts `DONE:` — mirrors `doneLineIndex` in
+/// tool_parse.ts (piece-based, `\r` stripped like JS split(/\r?\n/)).
+fn has_done_line(text: &str) -> bool {
+    text.split('\n')
+        .any(|l| l.strip_suffix('\r').unwrap_or(l).starts_with("DONE:"))
+}
+
+/// Parse a model reply with the bridge grammar — an exact mirror of
+/// `parseReply` in arena-bridge/src/tool_parse.ts (fence-only replies, DONE
+/// lines, concrete invalid reasons).
 pub fn parse_reply(text: &str) -> Parse {
-    let stripped = text.trim();
-    let lang = stripped.find("```tool");
-    let done = stripped.find("DONE:");
-    let (start, after_fence) = match (lang, done) {
-        (Some(l), Some(d)) if l < d => (Some(l), l + 7),
-        (Some(l), None) => (Some(l), l + 7),
-        _ => (None, 0),
-    };
-    match start {
-        Some(i) => {
-            let mut cut = i;
-            let mut j = i;
-            for rest in stripped[i..].split_inclusive('\n').skip(1) {
-                if rest.trim_end() == "```" {
-                    break;
-                }
-                j += rest.len();
-                cut = j;
-            }
-            let cut = cut.clamp(i + 7, stripped.len().max(i + 7));
-            let inner = &stripped[i..cut];
-            match inner.find('{') {
-                Some(o) => match serde_json::from_str::<Value>(inner[o..].trim()) {
-                    Ok(v) if v.is_object() => match v.get("tool").and_then(Value::as_str) {
-                        Some(t) if KNOWN_TOOLS.contains(&t) => Parse::Call {
-                            tool: t.to_string(),
-                            input: v.get("input").cloned().unwrap_or_else(|| json!({})),
-                        },
-                        Some(t) => Parse::Invalid {
-                            reason: format!("unknown tool {t:?} (not one of 14)"),
-                        },
-                        None => Parse::Invalid {
-                            reason: "missing required \"tool\" field".to_string(),
-                        },
-                    },
-                    Ok(_) => Parse::Invalid {
-                        reason: "tool block payload is not a JSON object".to_string(),
-                    },
-                    Err(e) => Parse::Invalid {
-                        reason: format!("malformed JSON in tool block: {e}"),
-                    },
-                },
-                None => Parse::Invalid {
-                    reason: "no JSON object in tool block".to_string(),
-                },
+    let fences = fence_matches(text);
+    if fences.is_empty() {
+        if has_done_line(text) {
+            return Parse::Done;
+        }
+        return Parse::Invalid {
+            reason: "reply had no ```tool fence and no DONE: line".to_string(),
+        };
+    }
+    if fences.len() > 1 {
+        return Parse::Invalid {
+            reason: format!("reply contained {} tool fences — exactly one is required", fences.len()),
+        };
+    }
+    // Prose outside the fence is invalid: strip every fence and require the
+    // remainder to be empty (after trim).
+    let mut outside = String::new();
+    let mut cursor = 0usize;
+    for (tag, _, match_end) in &fences {
+        outside.push_str(&text[cursor..*tag]);
+        cursor = *match_end;
+    }
+    outside.push_str(&text[cursor..]);
+    if !outside.trim().is_empty() {
+        return Parse::Invalid {
+            reason: "prose outside the tool fence — the fence must be the entire reply".to_string(),
+        };
+    }
+    let (_, body_start, body_end) = fences[0];
+    let body = text[body_start..body_end].trim();
+    let parsed: Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(_) => {
+            return Parse::Invalid {
+                reason: "tool fence body is not valid JSON".to_string(),
             }
         }
-        None => Parse::Invalid {
-            reason: "reply had no ```tool fence and no DONE: line".to_string(),
+    };
+    let obj = match parsed.as_object() {
+        Some(o) => o,
+        None => {
+            return Parse::Invalid {
+                reason: "tool fence body must be a JSON object".to_string(),
+            }
+        }
+    };
+    let tool = match obj.get("tool").and_then(Value::as_str) {
+        Some(t) if !t.is_empty() => t,
+        _ => {
+            return Parse::Invalid {
+                reason: "tool fence is missing a string \"tool\" field".to_string(),
+            }
+        }
+    };
+    if !KNOWN_TOOLS.contains(&tool) {
+        return Parse::Invalid {
+            reason: format!("unknown tool \"{tool}\""),
+        };
+    }
+    match obj.get("input") {
+        Some(Value::Object(_)) => Parse::Call {
+            tool: tool.to_string(),
+            input: obj.get("input").cloned().unwrap_or_else(|| json!({})),
+        },
+        _ => Parse::Invalid {
+            reason: "tool fence is missing an \"input\" object".to_string(),
         },
     }
 }
@@ -228,59 +285,74 @@ mod tests {
     use super::*;
     use crate::tools::class_of;
 
+    // Vectors ported 1:1 from arena-bridge/scripts/selftest.ts.
     #[test]
-    fn parse_done() {
-        assert!(matches!(parse_reply("all good. DONE: ok"), Parse::Done));
-    }
-
-    #[test]
-    fn parse_call() {
-        match parse_reply("```tool\n{\"tool\":\"Read\",\"input\":{\"file_path\":\"/tmp/x\"}}\n```") {
+    fn call_ok() {
+        match parse_reply("```tool\n{\"tool\":\"Read\",\"input\":{\"file_path\":\"a.txt\"}}\n```") {
             Parse::Call { tool, input } => {
                 assert_eq!(tool, "Read");
-                assert_eq!(input["file_path"], "/tmp/x");
+                assert_eq!(input["file_path"], "a.txt");
             }
             other => panic!("expected call, got {other:?}"),
         }
     }
 
     #[test]
-    fn parse_unknown_tool() {
+    fn done_one_liner() {
+        assert!(matches!(parse_reply("DONE: the answer is 42"), Parse::Done));
+    }
+
+    #[test]
+    fn done_block() {
+        assert!(matches!(parse_reply("Reasoning first.\nDONE:\nfinal text"), Parse::Done));
+    }
+
+    #[test]
+    fn prose_around_fence_is_invalid() {
         assert!(matches!(
-            parse_reply("```tool\n{\"tool\":\"Frobnicate\"}\n```"),
-            Parse::Invalid { .. }
+            parse_reply("Sure!\n```tool\n{\"tool\":\"LS\",\"input\":{}}\n```"),
+            Parse::Invalid { reason } if reason.contains("prose outside")
         ));
     }
 
     #[test]
-    fn parse_malformed_json() {
+    fn two_fences_are_invalid() {
         assert!(matches!(
-            parse_reply("```tool\n{\"tool\": oops\n```"),
-            Parse::Invalid { .. }
+            parse_reply("```tool\n{\"tool\":\"LS\",\"input\":{}}\n```\n```tool\n{\"tool\":\"LS\",\"input\":{}}\n```"),
+            Parse::Invalid { reason } if reason.contains("exactly one")
         ));
     }
 
     #[test]
-    fn parse_no_fence_is_invalid() {
+    fn bare_prose_is_invalid() {
         assert!(matches!(
-            parse_reply("just prose, no structure"),
+            parse_reply("just chatting"),
             Parse::Invalid { reason } if reason.contains("no ```tool fence")
         ));
     }
 
     #[test]
-    fn parse_missing_tool_field() {
+    fn bad_json_is_invalid() {
         assert!(matches!(
-            parse_reply("```tool\n{\"input\":{}}\n```"),
-            Parse::Invalid { reason } if reason.contains("tool")
+            parse_reply("```tool\n{not json}\n```"),
+            Parse::Invalid { reason } if reason.contains("JSON")
         ));
     }
 
     #[test]
-    fn parse_multiline_input_preserved() {
-        match parse_reply("```tool\n{\"tool\":\"Write\",\"input\":{\"file_path\":\"/tmp/a\",\"content\":\"line1\\nline2\"}}\n```") {
-            Parse::Call { input, .. } => assert_eq!(input["content"], "line1\nline2"),
-            other => panic!("expected call, got {other:?}"),
+    fn unknown_tool_is_invalid() {
+        assert!(matches!(
+            parse_reply("```tool\n{\"tool\":\"LaunchRockets\",\"input\":{}}\n```"),
+            Parse::Invalid { reason } if reason.contains("LaunchRockets")
+        ));
+    }
+
+    #[test]
+    fn known_tools_all_have_classes() {
+        // Lockstep with the bridge: every fence-legal tool must be a real tool.
+        assert_eq!(KNOWN_TOOLS.len(), 14);
+        for t in KNOWN_TOOLS {
+            assert_ne!(class_of(t), "unknown", "KNOWN_TOOLS entry {t} is not a real tool");
         }
     }
 
@@ -295,14 +367,5 @@ mod tests {
             split_origin("http://127.0.0.1:1234/v1"),
             ("http://127.0.0.1:1234", "/v1")
         );
-    }
-
-    #[test]
-    fn known_tools_all_have_classes() {
-        // Lockstep with the bridge: every fence-legal tool must be a real tool.
-        assert_eq!(KNOWN_TOOLS.len(), 14);
-        for t in KNOWN_TOOLS {
-            assert_ne!(class_of(t), "unknown", "KNOWN_TOOLS entry {t} is not a real tool");
-        }
     }
 }
