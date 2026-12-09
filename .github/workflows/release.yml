@@ -135,9 +135,10 @@ jobs:
           # The bridge is managed now (no FORGE_BRIDGE_EXTERNAL): the exact
           # chain that failed in the field must come up on the install too.
           $bok = $false
+          $bh = $null
           for ($i = 0; $i -lt 180; $i++) {
             try {
-              $null = Invoke-RestMethod -Uri 'http://127.0.0.1:20140/health' -TimeoutSec 2
+              $bh = Invoke-RestMethod -Uri 'http://127.0.0.1:20140/health' -TimeoutSec 2
               $bok = $true
               break
             } catch { Start-Sleep -Milliseconds 500 }
@@ -147,7 +148,32 @@ jobs:
             Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
             Die "managed bridge never answered /health within 90s. bridge.log tail: $blog"
           }
-          Write-Host 'managed bridge: ok (first-run browser materialization included)'
+          # QA contract: the body must be the JSON the runtime depends on —
+          # a plain-text 200 (or any drift) is exactly what silently killed
+          # bridges in the field while lenient clients stayed green.
+          if ($bh -is [string]) { Die "bridge /health is not JSON (got raw text): $bh" }
+          if ($bh.service -ne 'forge-bridge') { Die "bridge /health contract violated: $($bh | ConvertTo-Json -Compress)" }
+          Write-Host 'managed bridge: ok + JSON contract verified'
+
+          # THE field-failure gate: the RUNTIME's own Rust health client must
+          # see the bridge healthy (chunked decoding + JSON parse end-to-end).
+          # PowerShell handling chunked is not proof — only this is.
+          $rok = $false
+          $rh = $null
+          for ($i = 0; $i -lt 120; $i++) {
+            try {
+              $rh = Invoke-RestMethod -Uri 'http://127.0.0.1:20141/health' -TimeoutSec 2
+              if ($rh.bridge.healthy -eq $true) { $rok = $true; break }
+            } catch { }
+            Start-Sleep -Milliseconds 500
+          }
+          if (-not $rok) {
+            $blog = Get-Content (Join-Path $env:FORGE_DATA_DIR 'bridge.log') -Tail 40 -ErrorAction SilentlyContinue | Out-String
+            $rjson = if ($rh) { $rh | ConvertTo-Json -Compress } else { 'no runtime health response' }
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            Die "runtime's Rust health client never saw the bridge healthy (the v1.0.4 field bug). runtime health: $rjson | bridge.log: $blog"
+          }
+          Write-Host 'rust-client bridge verdict: healthy — the exact field failure path passes'
 
           $doc = Invoke-RestMethod -Uri 'http://127.0.0.1:20141/doctor' -TimeoutSec 15
           Write-Host "doctor: $($doc.status) (failed: $($doc.failed))"

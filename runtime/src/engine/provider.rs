@@ -153,5 +153,8 @@ pub async fn health(port: u16) -> Result<Value, String> {
     if status != 200 {
         return Err(format!("bridge health HTTP {status}"));
     }
-    serde_json::from_str(&text).map_err(|e| e.to_string())
+    serde_json::from_str::<Value>(&text).map_err(|e| {
+        let preview: String = text.chars().take(160).collect();
+        format!("health HTTP {status} but body is not JSON ({e}); body starts: {preview:?}")
+    })
 }

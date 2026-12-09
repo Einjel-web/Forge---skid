@@ -32,11 +32,11 @@ requires a reinstall.** Every failure produces an observable state and a recover
 
 ## Status
 
-**v1.0.4 — the full desktop app; the planner bridge starts reliably,
-explains itself, and recovers on its own** (60s-patient engine, auto-resume
-of bridge-down pauses, `bridge.log` for every bridge byte, honest discovery
-with no phantom fallbacks, and a CI gate that boots the installed runtime
-with the managed bridge before any release ships).
+**v1.0.5 — the full desktop app; QA-correct bridge health end to end**
+(the runtime's HTTP client now decodes chunked responses — the exact defect
+that made a healthy bridge look dead — plus streaming SSE decoding, tests
+that lock both, red-state self-heal, and a release gate that requires the
+runtime's own Rust client to see the installed bridge healthy).
 
 | Milestone | State |
 |---|---|
@@ -56,17 +56,19 @@ exist until the first green run on your machine.
 Every `v*` tag builds the **whole app** on CI (gates → bridge SEA → runtime
 release build → Tauri NSIS → smoke of `/health` + `/ui` + doctor → package):
 
-- **Download:** https://github.com/Einjel-web/Forge---skid/releases/tag/v1.0.4
-- `FORGE-Setup-v1.0.4.exe` — **the only thing to download**: runtime, bridge,
+- **Download:** https://github.com/Einjel-web/Forge---skid/releases/tag/v1.0.5
+- `FORGE-Setup-v1.0.5.exe` — **the only thing to download**: runtime, bridge,
   and UI are all inside; it installs one app (no extra exes to figure out)
 - `SHA256SUMS.txt` — verify what you downloaded
 
-Launch behavior: the runtime binds its port first (`/health` in <1s); the
-engine waits up to 60s for the bridge (first launch materializes its browser
-bundle) and pauses with the guardian's reason **plus the `bridge.log` tail**
-if it never comes up; bridge-down pauses **auto-resume** when the bridge is
-healthy again. Diagnostics are on-screen — a black, silent, or unexplained
-window is not possible. The title bar shows live `runtime` + `bridge` chips.
+Launch behavior: the runtime binds its port first; the bridge's chunked
+responses are decoded correctly by the runtime's own client (verified by a
+release gate against the installed files); the engine waits up to 60s for
+the bridge and pauses with the guardian's reason **plus the `bridge.log`
+tail** if it never comes up; bridge-down pauses **auto-resume** when the
+bridge is healthy again; red bridge state self-heals with periodic probe
+respawns. Diagnostics are on-screen — a black, silent, or unexplained
+window is not possible.
 
 First run of the app: log into LMArena in the Chrome window FORGE opens →
 Settings → **Calibrate selectors** → New task. `forge doctor` (or Settings →

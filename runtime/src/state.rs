@@ -277,10 +277,29 @@ pub fn start_bridge_guardian(state: Arc<AppState>) {
         let mut interval = tokio::time::interval(Duration::from_secs(10));
         let mut failures: u32 = 0;
         let mut healthy_since: Option<Instant> = None;
+        let mut last_probe = Instant::now();
         loop {
             interval.tick().await;
             if state.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
                 return;
+            }
+            // Red stays VISIBLE but is never a dead end: every 60 s one probe
+            // respawn, so a transient cause (port freed, AV relented) heals
+            // itself; red clears only when health actually passes.
+            {
+                let (red, managed) = {
+                    let st = state.bridge.read().await;
+                    (st.red, st.managed)
+                };
+                if red && managed && last_probe.elapsed() >= Duration::from_secs(60) {
+                    last_probe = Instant::now();
+                    state.ring.push(
+                        "warn",
+                        "bridge",
+                        "red — probe respawn attempt (self-heal)",
+                    );
+                    spawn_bridge(&state).await;
+                }
             }
             let port = state.config.bridge_port;
             let health = provider::health(port).await;
