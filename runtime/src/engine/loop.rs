@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::engine::permissions::{self, Decision};
-use crate::engine::provider::{Bridge, BridgeReply, ChatError, Parse};
+use crate::engine::provider::{self, Bridge, BridgeReply, ChatError, Parse};
 use crate::engine::session::{Msg, PendingPermission, SessionCell, Status};
 use crate::state::AppState;
 use crate::tools::{self, ToolCtx};
@@ -75,6 +75,16 @@ pub async fn run_session(state: Arc<AppState>, cell: Arc<SessionCell>, deps: Arc
             return;
         }
 
+        // The bridge must answer before we drive a turn. First launch can
+        // take a while (the bridge materializes its browser bundle), so be
+        // patient instead of failing blind; if it never comes up, pause with
+        // the guardian's own reason + bridge.log tail (auto-resumed when the
+        // guardian sees the bridge healthy again).
+        if let Err(e) = wait_for_bridge(&state, &deps).await {
+            pause(&cell, &format!("bridge-down: {e}")).await;
+            return;
+        }
+
         // Compaction pass (§6.1): one bridge call, same throttle, before chat.
         {
             let s = cell.data.read().await;
@@ -87,7 +97,7 @@ pub async fn run_session(state: Arc<AppState>, cell: Arc<SessionCell>, deps: Arc
                         tokio::time::sleep(Duration::from_secs(retry_after_secs)).await;
                     }
                     Err(e) => {
-                        pause_bridge(&cell, &e).await;
+                        pause_bridge(&state, &cell, &e).await;
                         return;
                     }
                 }
@@ -145,7 +155,7 @@ pub async fn run_session(state: Arc<AppState>, cell: Arc<SessionCell>, deps: Arc
             Some(Err(e)) => {
                 // Selector failure / logged out / bridge down → pause immediately,
                 // zero retries (§6.6).
-                pause_bridge(&cell, &e).await;
+                pause_bridge(&state, &cell, &e).await;
                 return;
             }
         };
@@ -348,7 +358,7 @@ async fn pause(cell: &Arc<SessionCell>, reason: &str) {
     cell.emit(json!({"type": "paused", "reason": reason}));
 }
 
-async fn pause_bridge(cell: &Arc<SessionCell>, err: &ChatError) {
+async fn pause_bridge(state: &AppState, cell: &Arc<SessionCell>, err: &ChatError) {
     let (code, message) = match err {
         ChatError::Down { code, message } => (code.clone(), message.clone()),
         ChatError::RateLimited { retry_after_secs } => (
@@ -356,9 +366,50 @@ async fn pause_bridge(cell: &Arc<SessionCell>, err: &ChatError) {
             format!("retry after {retry_after_secs}s"),
         ),
     };
-    let reason = format!("{code}: {message}");
-    cell.emit(json!({"type": "error", "code": code, "message": message}));
+    let mut reason = format!("{code}: {message}");
+    if code == "bridge-down" {
+        // The raw socket error explains nothing — attach what the guardian
+        // knows (spawn failures, restart budget) and the bridge's own output.
+        let note = state.bridge.read().await.reason.clone();
+        let tail = crate::state::bridge_log_tail(&state.config.data_dir, 500);
+        reason = format!("{reason}\n guardian: {note}");
+        if !tail.trim().is_empty() {
+            reason = format!("{reason}\n bridge.log: {tail}");
+        }
+    }
+    let emit_msg = reason.clone();
+    cell.emit(json!({"type": "error", "code": code, "message": emit_msg}));
     pause(cell, &reason).await;
+}
+
+/// Wait for the bridge to answer /health (patient, bounded) — never a blind
+/// instant failure on first launch, never an infinite hang.
+async fn wait_for_bridge(state: &AppState, deps: &EngineDeps) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        if provider::health(deps.bridge.port).await.is_ok() {
+            return Ok(());
+        }
+        {
+            let b = state.bridge.read().await;
+            if b.red {
+                return Err(format!(
+                    "bridge is red after {} restart(s): {}",
+                    b.restarts, b.reason
+                ));
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let note = state.bridge.read().await.reason.clone();
+            let tail = crate::state::bridge_log_tail(&state.config.data_dir, 500);
+            let mut msg = format!("bridge not answering after 60s — last status: {note}");
+            if !tail.trim().is_empty() {
+                msg = format!("{msg}\n bridge.log: {tail}");
+            }
+            return Err(msg);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 /// Returns true when a decision was recorded; false when cancelled/paused.

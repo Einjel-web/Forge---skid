@@ -287,6 +287,7 @@ pub fn start_bridge_guardian(state: Arc<AppState>) {
             let mut status = state.bridge.write().await;
             match health {
                 Ok(_) => {
+                    let was_down = !status.healthy;
                     status.healthy = true;
                     status.last_ok = Some(now());
                     if status.red && status.managed {
@@ -303,6 +304,19 @@ pub fn start_bridge_guardian(state: Arc<AppState>) {
                     if healthy_since.map(|t| t.elapsed().as_secs() > 60).unwrap_or(false) {
                         status.restarts = 0; // stable for 60 s → reset budget
                         healthy_since = Some(Instant::now());
+                    }
+                    let should_resume = was_down && status.managed;
+                    drop(status);
+                    if should_resume {
+                        // The bridge came back: sessions the engine paused with
+                        // "bridge-down" resume themselves — no reinstall, no
+                        // manual click (permission/model pauses are untouched).
+                        state.ring.push(
+                            "info",
+                            "bridge",
+                            "bridge healthy — auto-resuming sessions paused by bridge-down",
+                        );
+                        resume_bridge_paused(&state).await;
                     }
                 }
                 Err(e) => {
@@ -336,17 +350,63 @@ pub fn start_bridge_guardian(state: Arc<AppState>) {
 async fn spawn_bridge(state: &Arc<AppState>) {
     let cmd = &state.config.bridge_cmd;
     if cmd.is_empty() {
+        let reason = if std::env::var("FORGE_BRIDGE_CMD").is_ok() {
+            "FORGE_BRIDGE_CMD is set but empty — cannot start bridge".to_string()
+        } else {
+            "forge-bridge.exe not found in the install tree — incomplete install; run the setup exe again".to_string()
+        };
         let mut status = state.bridge.write().await;
         status.red = true;
-        status.reason = "FORGE_BRIDGE_CMD empty — cannot start bridge".into();
+        status.reason = reason;
         state.ring.push("fatal", "bridge", status.reason.clone());
+        state.emit_global(json!({"type": "bridge", "state": "red", "reason": status.reason.clone()}));
         return;
+    }
+    // Every bridge byte goes to data/bridge.log (§ nothing-is-silent): a
+    // crash that kills the bridge must leave its reason on disk, and the
+    // engine's pause message carries the tail of this file.
+    let data = &state.config.data_dir;
+    let _ = std::fs::create_dir_all(data);
+    let log_path = data.join("bridge.log");
+    let log_open = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path);
+    if let Ok(mut f) = &log_open {
+        use std::io::Write;
+        let _ = writeln!(
+            f,
+            "\n=== bridge spawn ts={} cmd={} ===",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            cmd.join(" ")
+        );
     }
     let mut command = tokio::process::Command::new(&cmd[0]);
     command.args(&cmd[1..]);
     command.kill_on_drop(true);
-    command.stdout(std::process::Stdio::null());
-    command.stderr(std::process::Stdio::null());
+    match log_open {
+        Ok(f) => {
+            let err_f = f.try_clone().ok();
+            command.stdout(std::process::Stdio::from(f));
+            if let Some(err_f) = err_f {
+                command.stderr(std::process::Stdio::from(err_f));
+            } else {
+                command.stderr(std::process::Stdio::null());
+            }
+        }
+        Err(e) => {
+            state.ring.push(
+                "warn",
+                "bridge",
+                format!("cannot open bridge.log ({e}) — bridge output discarded"),
+            );
+            command.stdout(std::process::Stdio::null());
+            command.stderr(std::process::Stdio::null());
+        }
+    }
     // Windows: never flash a console window for the bridge (user-facing app).
     #[cfg(windows)]
     command.creation_flags(0x0800_0000);
@@ -371,11 +431,47 @@ async fn spawn_bridge(state: &Arc<AppState>) {
             state.emit_global(json!({"type": "bridge", "state": "started", "pid": pid}));
         }
         Err(e) => {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&state.config.data_dir.join("bridge.log"))
+            {
+                use std::io::Write;
+                let _ = writeln!(f, "spawn failed: {e}");
+            }
             let mut status = state.bridge.write().await;
             status.red = true;
             status.reason = format!("failed to spawn bridge ({}): {e}", cmd.join(" "));
             state.ring.push("fatal", "bridge", status.reason.clone());
+            state.emit_global(json!({"type": "bridge", "state": "red", "reason": status.reason.clone()}));
         }
+    }
+}
+
+/// Tail of data/bridge.log — surfaced in engine pause messages so a dead
+/// bridge explains itself without anyone opening a file.
+pub fn bridge_log_tail(data_dir: &std::path::Path, max_chars: usize) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let path = data_dir.join("bridge.log");
+    let mut f = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(_) => return String::new(),
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut buf: Vec<u8> = Vec::new();
+    if len > 8 * 1024 {
+        let _ = f.seek(SeekFrom::End(-8 * 1024));
+    }
+    if f.read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let skip = trimmed.chars().count() - max_chars;
+        trimmed.chars().skip(skip).collect()
     }
 }
 
@@ -408,4 +504,29 @@ async fn restart_bridge(state: &Arc<AppState>) -> bool {
     tokio::time::sleep(Duration::from_secs(backoff)).await;
     spawn_bridge(state).await;
     false
+}
+
+/// Auto-resume exactly the sessions the engine paused because the bridge was
+/// down (reason prefix `bridge-down`). Permission pauses, model pauses and
+/// operator pauses are never touched.
+async fn resume_bridge_paused(state: &Arc<AppState>) {
+    let cells: Vec<Arc<SessionCell>> =
+        state.sessions.read().await.values().cloned().collect();
+    for cell in cells {
+        {
+            let mut s = cell.data.write().await;
+            match &s.status {
+                Status::Paused { reason } if reason.starts_with("bridge-down") => {
+                    s.status = Status::Running;
+                    s.cancel = false;
+                    s.touch();
+                    cell.log_status(&s.status);
+                    cell.emit(json!({"type": "status", "status": s.status.clone()}));
+                }
+                _ => continue,
+            }
+        }
+        // engine_alive guards double-starts (user may have clicked resume first).
+        let _ = state.start_engine(Arc::clone(&cell));
+    }
 }

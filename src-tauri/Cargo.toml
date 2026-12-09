@@ -1,6 +1,6 @@
 [package]
 name = "forge-desktop"
-version = "1.0.3"
+version = "1.0.4"
 description = "FORGE desktop shell — plans in your LMArena account, acts on this machine"
 edition = "2021"
 

@@ -132,6 +132,23 @@ jobs:
           }
           Write-Host 'health: ok'
 
+          # The bridge is managed now (no FORGE_BRIDGE_EXTERNAL): the exact
+          # chain that failed in the field must come up on the install too.
+          $bok = $false
+          for ($i = 0; $i -lt 180; $i++) {
+            try {
+              $null = Invoke-RestMethod -Uri 'http://127.0.0.1:20140/health' -TimeoutSec 2
+              $bok = $true
+              break
+            } catch { Start-Sleep -Milliseconds 500 }
+          }
+          if (-not $bok) {
+            $blog = Get-Content (Join-Path $env:FORGE_DATA_DIR 'bridge.log') -Tail 40 -ErrorAction SilentlyContinue | Out-String
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            Die "managed bridge never answered /health within 90s. bridge.log tail: $blog"
+          }
+          Write-Host 'managed bridge: ok (first-run browser materialization included)'
+
           $doc = Invoke-RestMethod -Uri 'http://127.0.0.1:20141/doctor' -TimeoutSec 15
           Write-Host "doctor: $($doc.status) (failed: $($doc.failed))"
 

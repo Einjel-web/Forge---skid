@@ -34,12 +34,14 @@ pub enum ChatError {
 
 pub struct Bridge {
     pub base: String, // http://127.0.0.1:20140
+    pub port: u16,
 }
 
 impl Bridge {
     pub fn new(port: u16) -> Self {
         Self {
             base: format!("http://127.0.0.1:{port}"),
+            port,
         }
     }
 

@@ -1,7 +1,7 @@
 //! Configuration from environment + flags. Every value has a sane default;
 //! nothing is silent — startup prints what it resolved.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -119,29 +119,68 @@ fn default_ui_dir() -> PathBuf {
     PathBuf::from("ui/dist")
 }
 
-/// Auto-discover the packaged bridge child (§2). Observable failure later if
-/// missing — /health and doctor report it, never a silent no-op.
+/// Depth-limited BFS for a known file name — the install layout must not be
+/// allowed to silently break bridge discovery.
+fn find_named(dir: &Path, names: &[&str], depth: usize) -> Option<PathBuf> {
+    if depth == 0 {
+        return None;
+    }
+    for n in names {
+        let direct = dir.join(n);
+        if direct.exists() {
+            return Some(direct);
+        }
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if let Some(found) = find_named(&p, names, depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// Auto-discover the packaged bridge child (§2). Searches the whole install
+/// tree (any layout), falls back to the dev tree ONLY when it actually exists,
+/// and otherwise returns an empty command — spawn_bridge then reports a clear
+/// "incomplete install" instead of launching a path that was never real
+/// (the old `npx tsx arena-bridge/scripts/serve.ts` fallback pointed at a
+/// file that does not exist).
 fn auto_bridge_cmd(port: u16) -> Vec<String> {
     let names = ["forge-bridge.exe", "forge-bridge"];
-    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut roots: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(d) = exe.parent() {
-            dirs.push(d.to_path_buf());
-            if let Some(d2) = d.parent() {
-                dirs.push(d2.to_path_buf());
+            roots.push(d.to_path_buf());
+            if let Some(p) = d.parent() {
+                roots.push(p.to_path_buf());
             }
         }
     }
-    dirs.push(PathBuf::from("."));
-    dirs.push(PathBuf::from("arena-bridge").join("dist"));
-    for d in &dirs {
-        for n in names {
-            let p = d.join(n);
-            if p.exists() {
-                return vec![p.display().to_string(), "serve".into(), "--port".into(), port.to_string()];
-            }
+    roots.push(PathBuf::from("."));
+    for root in &roots {
+        if let Some(found) = find_named(root, &names, 4) {
+            return vec![
+                found.display().to_string(),
+                "serve".into(),
+                "--port".into(),
+                port.to_string(),
+            ];
         }
     }
-    // Fall back to the source-tree dev path (tsx scripts/serve.ts).
-    vec!["npx".into(), "tsx".into(), "arena-bridge/scripts/serve.ts".into(), "--port".into(), port.to_string()]
+    // Dev tree only — a real file, never a made-up one.
+    if PathBuf::from("arena-bridge/src/cli.ts").exists() {
+        return vec![
+            "npx".into(),
+            "tsx".into(),
+            "arena-bridge/src/cli.ts".into(),
+            "serve".into(),
+            "--port".into(),
+            port.to_string(),
+        ];
+    }
+    Vec::new()
 }
