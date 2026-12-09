@@ -151,7 +151,9 @@ impl LocalPlanner {
         });
         let url = format!("{}/chat/completions", self.base.trim_end_matches('/'));
         let fut = async {
-            let (status, text) = http::request(&url, "POST", Some(body.to_string()), &[]).await?;
+            let (status, text) = http::request(&url, "POST", Some(body.to_string()), &[])
+                .await
+                .map_err(|e| format!("{e}"))?;
             Ok::<(u16, String), String>((status, text))
         };
         let (status, text) = match tokio::time::timeout(Duration::from_secs(120), fut).await {
