@@ -17,19 +17,55 @@ async fn main() {
     // §4.4); a bridge that is not up yet falls back to the built-in wording
     // and the first call pauses observably if the bridge never comes up.
     let bridge = Bridge::new(bridge_port);
-    let repair_prompt = fetch_repair_prompt(&bridge.base)
-        .await
-        .unwrap_or_else(|| turn::DEFAULT_REPAIR_PROMPT.to_string());
+    let bridge_base = bridge.base.clone();
 
+    // Built-in repair wording first: the HTTP port must open BEFORE anything
+    // else — the previous boot-time bridge fetch always burned its full 3 s
+    // timeout (the bridge is spawned by us, milliseconds later) and delayed
+    // /health for no benefit.
     let deps = Arc::new(EngineDeps {
         bridge,
         checkpoints_root: config.checkpoints_dir(),
-        repair_prompt,
+        repair_prompt: std::sync::RwLock::new(turn::DEFAULT_REPAIR_PROMPT.to_string()),
     });
     let state = Arc::new(AppState::new(config, deps));
 
     // Bridge guardian (§2): spawn the managed bridge child, heartbeat 10 s.
     forge_runtime::state::start_bridge_guardian(Arc::clone(&state));
+
+    // Background: refresh the repair prompt as soon as the bridge answers —
+    // observably upgrades the wording, never delays startup.
+    {
+        let state_bg = Arc::clone(&state);
+        let base = bridge_base;
+        tokio::spawn(async move {
+            for _ in 0..90 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if state_bg.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                let up = forge_runtime::engine::provider::health(state_bg.config.bridge_port).await;
+                if up.is_ok() {
+                    if let Some(text) = fetch_repair_prompt(&base).await {
+                        *state_bg
+                            .deps
+                            .repair_prompt
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner()) = text;
+                        state_bg
+                            .ring
+                            .push("info", "engine", "repair prompt refreshed from bridge");
+                        return;
+                    }
+                }
+            }
+            state_bg.ring.push(
+                "warn",
+                "engine",
+                "repair prompt: bridge never answered — keeping built-in wording",
+            );
+        });
+    }
 
     let app = forge_runtime::routes::router(Arc::clone(&state));
     let addr = SocketAddr::from(([0, 0, 0, 0], port));

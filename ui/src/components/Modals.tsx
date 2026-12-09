@@ -201,7 +201,16 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
         </div>
         {rt?.error && (
           <div className="rounded-lg border border-red-500/30 bg-red-500/10 p-2 text-[11px] text-red-300">
-            Startup error: {rt.error}
+            Runtime error: {rt.error}
+            {rt.log_tail ? (
+              <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-all rounded bg-zinc-900/80 p-2 text-[10px] text-zinc-400">
+                {rt.log_tail}
+              </pre>
+            ) : (
+              <div className="mt-1 text-red-400/80">
+                No runtime output yet — if this persists, antivirus is likely blocking forge-runtime.exe.
+              </div>
+            )}
             <div className="mt-1 text-red-400/80">Runtime log: {rt.log_path ?? '—'}</div>
           </div>
         )}

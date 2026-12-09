@@ -26,7 +26,9 @@ pub const DEFAULT_REPAIR_PROMPT: &str = "Your previous reply did not contain exa
 pub struct EngineDeps {
     pub bridge: Bridge,
     pub checkpoints_root: PathBuf,
-    pub repair_prompt: String,
+    /// Refreshed from the bridge once it answers (background task);
+    /// built-in wording until then — never blocks startup.
+    pub repair_prompt: std::sync::RwLock<String>,
 }
 
 /// Bridge messages: FORGE's transcript → wire format (tool results become
@@ -176,7 +178,12 @@ pub async fn run_session(state: Arc<AppState>, cell: Arc<SessionCell>, deps: Arc
                     pause(&cell, "model-format-drift — repair budget exhausted").await;
                     return;
                 }
-                let repair = format!("{}\n\n(reason: {})", deps.repair_prompt, reason);
+                let rp = deps
+                    .repair_prompt
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let repair = format!("{rp}\n\n(reason: {reason})");
                 push(&cell, Msg::user(repair)).await;
                 continue;
             }
@@ -186,7 +193,12 @@ pub async fn run_session(state: Arc<AppState>, cell: Arc<SessionCell>, deps: Arc
                     pause(&cell, "model-format-drift — no parseable block").await;
                     return;
                 }
-                push(&cell, Msg::user(deps.repair_prompt.clone())).await;
+                let rp = deps
+                    .repair_prompt
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                push(&cell, Msg::user(rp)).await;
                 continue;
             }
             Parse::Call { tool, input } => {

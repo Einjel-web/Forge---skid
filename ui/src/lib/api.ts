@@ -93,6 +93,7 @@ export type RuntimeStatus = {
   pid?: number | null;
   error?: string | null;
   log_path?: string | null;
+  log_tail?: string;
   health_ok?: boolean | null;
 };
 

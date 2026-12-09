@@ -109,7 +109,9 @@ jobs:
           $rt = $paths.rt; $bridge = $paths.bridge; $uiDir = $paths.ui
           Write-Host "runtime: $rt"; Write-Host "ui: $uiDir"
 
-          $env:FORGE_BRIDGE_EXTERNAL = '1'
+          # NO FORGE_BRIDGE_EXTERNAL: exercise the user's real boot path —
+          # the runtime must answer /health immediately even while it spawns
+          # and supervises the managed bridge (bind-first contract).
           $env:FORGE_WORKSPACE = Join-Path $PWD 'smoke-ws'
           $env:FORGE_UI_DIR = $uiDir
           $env:FORGE_DATA_DIR = Join-Path $PWD 'smoke-data'
