@@ -176,7 +176,7 @@ jobs:
             if ($wmsg.Length -gt 700) { $wmsg = $wmsg.Substring(0, 700) }
             Die "render gate failed: landing screen missing | $mounted | watchdog: $wmsg | dom length $($dom.Length)"
           }
-          if ($dom -match 'forge-watchdog') {
+          if ($dom -match 'id="forge-watchdog"') {
             $wmsg = 'n/a'
             if ($dom -match '(?s)id="forge-watchdog"[^>]*>(.*?)</div>') { $wmsg = $Matches[1] }
             $wmsg = $wmsg -replace '\s+', ' '
