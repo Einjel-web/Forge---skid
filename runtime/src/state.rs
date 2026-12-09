@@ -374,7 +374,8 @@ async fn spawn_bridge(state: &Arc<AppState>) {
         .open(&log_path);
     if let Ok(f) = &log_open {
         use std::io::Write;
-        // `impl Write for &File` — appending through a shared handle.
+        // `impl Write for &File`: a mutable binding of the shared handle.
+        let mut f = f;
         let _ = writeln!(
             f,
             "\n=== bridge spawn ts={} cmd={} ===",
