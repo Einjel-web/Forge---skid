@@ -98,7 +98,7 @@ pub async fn detect() -> Option<LocalPlanner> {
         return Some(LocalPlanner { base, model: model.trim().to_string() });
     }
     // Ollama: model ids from /api/tags, chat base is its OpenAI-compat /v1.
-    if let Ok(v) = probe("http://127.0.0.1:11434/api/tags").await {
+    if let Ok(v) = probe("http://127.0.0.1:11434", "/api/tags").await {
         let names: Vec<String> = v
             .get("models")
             .and_then(Value::as_array)
@@ -112,8 +112,11 @@ pub async fn detect() -> Option<LocalPlanner> {
         }
     }
     // OpenAI-compatible listings (LM Studio, llama.cpp, …).
-    for base in ["http://127.0.0.1:1234/v1", "http://127.0.0.1:8080/v1"] {
-        if let Ok(v) = probe(&format!("{base}/models")).await {
+    for (origin, base) in [
+        ("http://127.0.0.1:1234", "http://127.0.0.1:1234/v1"),
+        ("http://127.0.0.1:8080", "http://127.0.0.1:8080/v1"),
+    ] {
+        if let Ok(v) = probe(origin, "/v1/models").await {
             let ids: Vec<String> = v
                 .get("data")
                 .and_then(Value::as_array)
@@ -127,17 +130,31 @@ pub async fn detect() -> Option<LocalPlanner> {
     None
 }
 
-async fn probe(url: &str) -> Result<Value, String> {
+async fn probe(origin: &str, path: &str) -> Result<Value, String> {
     let fut = async {
-        let (status, body) = http::get(url).await.map_err(|e| format!("{e}"))?;
+        let (status, body) = http::get(origin, path).await.map_err(|e| format!("{e}"))?;
         if status != 200 {
-            return Err(format!("HTTP {status} from {url}"));
+            return Err(format!("HTTP {status} from {origin}{path}"));
         }
-        serde_json::from_str::<Value>(&body).map_err(|e| format!("bad JSON from {url}: {e}"))
+        serde_json::from_str::<Value>(&body).map_err(|e| format!("bad JSON from {origin}{path}: {e}"))
     };
     tokio::time::timeout(Duration::from_millis(800), fut)
         .await
-        .map_err(|_| format!("timeout probing {url}"))?
+        .map_err(|_| format!("timeout probing {origin}{path}"))?
+}
+
+/// Split `http://host:port/v1` into (`http://host:port`, `/v1`) for the
+/// base+path style of `crate::http`.
+fn split_origin(base: &str) -> (&str, &str) {
+    let scheme_end = base.find("://").map(|i| i + 3).unwrap_or(0);
+    let rest = &base[scheme_end..];
+    match rest.find('/') {
+        Some(i) => {
+            let prefix_len = base.len() - rest.len() + i;
+            (&base[..prefix_len], &rest[i..])
+        }
+        None => (base, ""),
+    }
 }
 
 impl LocalPlanner {
@@ -149,9 +166,11 @@ impl LocalPlanner {
             "messages": messages,
             "stream": false,
         });
-        let url = format!("{}/chat/completions", self.base.trim_end_matches('/'));
+        let (origin, prefix) = split_origin(self.base.trim_end_matches('/'));
+        let path = format!("{prefix}/chat/completions");
+        let body_str = body.to_string();
         let fut = async {
-            let (status, text) = http::request(&url, "POST", Some(body.to_string()), &[])
+            let (status, text) = http::request(origin, "POST", &path, Some(&body_str))
                 .await
                 .map_err(|e| format!("{e}"))?;
             Ok::<(u16, String), String>((status, text))
@@ -263,6 +282,19 @@ mod tests {
             Parse::Call { input, .. } => assert_eq!(input["content"], "line1\nline2"),
             other => panic!("expected call, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn split_origin_paths() {
+        assert_eq!(
+            split_origin("http://127.0.0.1:11434/v1"),
+            ("http://127.0.0.1:11434", "/v1")
+        );
+        assert_eq!(split_origin("http://127.0.0.1:8080"), ("http://127.0.0.1:8080", ""));
+        assert_eq!(
+            split_origin("http://127.0.0.1:1234/v1"),
+            ("http://127.0.0.1:1234", "/v1")
+        );
     }
 
     #[test]
