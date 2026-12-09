@@ -1,13 +1,18 @@
-//! HTTP API (§3): sessions · events(SSE) · models · checkpoints ·
-//! diagnostics · health · doctor · cost · permission · calibrate · /ui.
+//! HTTP API: sessions · events(SSE) · providers · checkpoints ·
+//! diagnostics · health · doctor · cost · permission · /ui.
+//!
+//! Bound to 127.0.0.1 only. Every request must carry a loopback Host header
+//! (blocks DNS-rebinding pages), and state-changing requests must come from
+//! FORGE's own origin (blocks cross-site requests from other web pages).
 
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::{
-    extract::{Path as AxPath, Query, State as St, Json},
-    http::{header, StatusCode, Uri},
+    extract::{Path as AxPath, Query, Request, State as St, Json},
+    http::{header, Method, StatusCode, Uri},
+    middleware::{self, Next},
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Redirect, Response,
@@ -33,18 +38,58 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/permission", post(permission))
         .route("/events", get(events))
         .route("/models", get(models))
+        .route("/settings/providers", get(get_providers).post(set_providers))
+        .route("/settings/providers/test", post(test_provider))
         .route("/checkpoints", get(checkpoints))
         .route("/checkpoints/restore", post(restore))
         .route("/diagnostics", get(diagnostics))
         .route("/diagnostics/dump", post(diag_dump))
         .route("/doctor", get(doctor))
         .route("/cost", get(cost))
-        .route("/calibrate", post(calibrate))
         .route("/ui", get(ui_redirect))
         .route("/ui/", get(ui_root))
         .route("/ui/{*path}", get(ui_file))
         .fallback(spa_fallback)
+        .layer(middleware::from_fn_with_state(Arc::clone(&state), guard))
         .with_state(state)
+}
+
+/// Loopback-only request guard (see module docs).
+async fn guard(St(state): St<Arc<AppState>>, req: Request, next: Next) -> Response {
+    let port = state.config.port;
+    let host_ok = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .map(|h| host_allowed(h, port))
+        .unwrap_or(false);
+    if !host_ok {
+        return err(StatusCode::FORBIDDEN, "forbidden host — FORGE only answers http://127.0.0.1 or http://localhost");
+    }
+    let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
+    if !safe {
+        let origin = req.headers().get(header::ORIGIN).and_then(|h| h.to_str().ok());
+        if let Some(o) = origin {
+            if !origin_allowed(o, port) {
+                return err(StatusCode::FORBIDDEN, "cross-origin request refused");
+            }
+        }
+    }
+    next.run(req).await
+}
+
+pub fn host_allowed(host: &str, port: u16) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}") || h == format!("[::1]:{port}")
+}
+
+pub fn origin_allowed(origin: &str, port: u16) -> bool {
+    let o = origin.trim().to_ascii_lowercase();
+    o == format!("http://127.0.0.1:{port}")
+        || o == format!("http://localhost:{port}")
+        || o == "tauri://localhost"
+        || o == "http://tauri.localhost"
+        || o == "https://tauri.localhost"
 }
 
 fn err(code: StatusCode, message: &str) -> Response {
@@ -56,17 +101,29 @@ fn err(code: StatusCode, message: &str) -> Response {
 // ---------------------------------------------------------------------------
 
 async fn health(St(state): St<Arc<AppState>>) -> Json<Value> {
-    let bridge = state.bridge.read().await.clone();
     let sessions = state.sessions.read().await.len();
-    let planner = state.planner.read().await.clone();
+    let last = state.last_provider.read().await.clone();
+    let settings = state.deps.llm.settings();
+    let mut usable: Vec<String> = Vec::new();
+    for p in settings.providers.iter().filter(|p| p.usable()) {
+        // A local server only counts when it is actually running (a refused
+        // loopback connection fails instantly; a resolved model is cached).
+        if crate::engine::llm::is_loopback_url(&p.base_url) {
+            let probe = tokio::time::timeout(std::time::Duration::from_secs(2), state.deps.llm.resolve_model(p)).await;
+            if !matches!(probe, Ok(Ok(_))) {
+                continue;
+            }
+        }
+        usable.push(p.id.clone());
+    }
     Json(json!({
-        "status": if bridge.red { "degraded" } else { "ok" },
+        "status": if usable.is_empty() { "needs-setup" } else { "ok" },
         "service": "forge-runtime",
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_secs": crate::engine::session::now().saturating_sub(state.started),
         "sessions": sessions,
-        "bridge": bridge,
-        "planner": planner,
+        "providers": usable,
+        "last_provider": last,
         "workspace": state.config.workspace.display().to_string(),
     }))
 }
@@ -93,7 +150,7 @@ async fn cost(St(state): St<Arc<AppState>>, Query(q): Query<CostQ>) -> Json<Valu
         "tokens_in_est": total_in,
         "tokens_out_est": total_out,
         "sessions": scope,
-        "note": "estimates (chars/4 from the bridge) — never measured token counts, never currency (§0.3)",
+        "note": "token counts as reported by the provider (estimated when it reports none)",
     }))
 }
 
@@ -102,21 +159,65 @@ struct CostQ {
     session: Option<String>,
 }
 
-async fn models(St(state): St<Arc<AppState>>) -> Response {
-    let (status, body) = match crate::http::get(
-        &format!("http://127.0.0.1:{}", state.config.bridge_port),
-        "/v1/models",
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => return err(StatusCode::BAD_GATEWAY, &format!("bridge unreachable: {}", e.0)),
+/// Which model each usable provider will use (configured or auto-picked).
+async fn models(St(state): St<Arc<AppState>>) -> Json<Value> {
+    let mut out = Vec::new();
+    for p in state.deps.llm.settings().providers.iter().filter(|p| p.usable()) {
+        match state.deps.llm.resolve_model(p).await {
+            Ok(m) => out.push(json!({"provider": p.id, "model": m})),
+            Err(e) => out.push(json!({"provider": p.id, "error": e})),
+        }
+    }
+    Json(json!({"models": out}))
+}
+
+// ---------------------------------------------------------------------------
+// Provider settings (keys are write-only: GET never returns them)
+// ---------------------------------------------------------------------------
+
+async fn get_providers(St(state): St<Arc<AppState>>) -> Json<Value> {
+    Json(state.deps.llm.public_settings())
+}
+
+async fn set_providers(St(state): St<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+    match state.deps.llm.update(&body) {
+        Ok(()) => {
+            state.ring.push("info", "settings", "model provider settings saved");
+            state.emit_global(json!({"type": "providers.updated"}));
+            Json(state.deps.llm.public_settings()).into_response()
+        }
+        Err(e) => err(StatusCode::UNPROCESSABLE_ENTITY, &e),
+    }
+}
+
+#[derive(Deserialize)]
+struct TestBody {
+    id: String,
+}
+
+/// Check a provider without spending tokens: list its models and resolve the
+/// one FORGE would use.
+async fn test_provider(St(state): St<Arc<AppState>>, Json(body): Json<TestBody>) -> Response {
+    let settings = state.deps.llm.settings();
+    let Some(p) = settings.providers.iter().find(|p| p.id == body.id) else {
+        return err(StatusCode::NOT_FOUND, "no such provider");
     };
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::from(body))
-        .unwrap_or_else(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"))
+    if p.needs_key() && p.api_key.trim().is_empty() {
+        return err(StatusCode::UNPROCESSABLE_ENTITY, &format!("{}: no API key set", p.id));
+    }
+    match state.deps.llm.list_models(p).await {
+        Ok(ids) => {
+            let model = state.deps.llm.resolve_model(p).await;
+            Json(json!({
+                "ok": model.is_ok(),
+                "models_available": ids.len(),
+                "model": model.as_ref().ok(),
+                "error": model.err(),
+            }))
+            .into_response()
+        }
+        Err(e) => err(StatusCode::BAD_GATEWAY, &e),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -125,7 +226,7 @@ async fn models(St(state): St<Arc<AppState>>) -> Response {
 
 async fn list_sessions(St(state): St<Arc<AppState>>) -> Json<Value> {
     let mut out = Vec::new();
-    for (id, cell) in state.sessions.read().await.clone() {
+    for (_id, cell) in state.sessions.read().await.clone() {
         let s = cell.data.read().await;
         out.push(json!({
             "id": s.id.clone(),
@@ -418,10 +519,9 @@ async fn restore(St(state): St<Arc<AppState>>, Json(body): Json<RestoreBody>) ->
 // ---------------------------------------------------------------------------
 
 async fn diagnostics(St(state): St<Arc<AppState>>) -> Json<Value> {
-    let bridge = state.bridge.read().await.clone();
     Json(json!({
         "ring": state.ring.entries(),
-        "bridge": bridge,
+        "last_provider": state.last_provider.read().await.clone(),
         "uptime_secs": crate::engine::session::now().saturating_sub(state.started),
     }))
 }
@@ -431,44 +531,6 @@ async fn diag_dump(St(state): St<Arc<AppState>>) -> Response {
         Ok(path) => Json(json!({"ok": true, "path": path.display().to_string()})).into_response(),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
-}
-
-// ---------------------------------------------------------------------------
-// Calibration (§5.2): operator-triggered, sends no messages — it only reads
-// the live DOM and saves the selectors the runtime will use.
-// ---------------------------------------------------------------------------
-
-async fn calibrate(St(state): St<Arc<AppState>>, Json(body): Json<Value>) -> Response {
-    let (status, text) = match crate::http::post(
-        &format!("http://127.0.0.1:{}", state.config.bridge_port),
-        "/calibrate",
-        &body.to_string(),
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => return err(StatusCode::BAD_GATEWAY, &format!("bridge unreachable: {}", e.0)),
-    };
-    if status == 200 {
-        if let Ok(v) = serde_json::from_str::<Value>(&text) {
-            if let Some(sel) = v.get("selectors") {
-                let path = state.config.selectors_file();
-                if std::fs::create_dir_all(&state.config.data_dir).is_ok()
-                    && std::fs::write(&path, serde_json::to_string_pretty(sel).unwrap_or_default()).is_ok()
-                {
-                    state
-                        .ring
-                        .push("info", "calibrate", format!("selectors saved to {}", path.display()));
-                    state.emit_global(json!({"type": "calibrated", "path": path.display().to_string()}));
-                }
-            }
-        }
-    }
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::from(text))
-        .unwrap_or_else(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"))
 }
 
 // ---------------------------------------------------------------------------
@@ -587,3 +649,24 @@ fn serve_ui(ui_dir: &PathBuf, rel: &str) -> Response {
 
 #[allow(dead_code)]
 fn _uri_placeholder(_: Uri) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_check() {
+        assert!(host_allowed("127.0.0.1:20141", 20141));
+        assert!(host_allowed("localhost:20141", 20141));
+        assert!(!host_allowed("evil.example:20141", 20141));
+        assert!(!host_allowed("127.0.0.1:80", 20141));
+        assert!(!host_allowed("192.168.1.5:20141", 20141));
+    }
+
+    #[test]
+    fn origin_check() {
+        assert!(origin_allowed("http://127.0.0.1:20141", 20141));
+        assert!(!origin_allowed("https://evil.example", 20141));
+        assert!(!origin_allowed("null", 20141));
+    }
+}

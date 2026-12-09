@@ -10,3 +10,4 @@ target/
 # packaged UI is copied in by the release build — keep only the placeholder
 src-tauri/ui-dist/*
 !src-tauri/ui-dist/.gitkeep
+src-tauri/app/

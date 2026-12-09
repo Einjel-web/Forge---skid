@@ -1,4 +1,5 @@
-//! Dependency-free HTTP + SSE client to the bridge on 127.0.0.1 (loopback
+//! Dependency-free HTTP + SSE client for 127.0.0.1 (the `forge` CLI talks to
+//! the runtime with it; loopback
 //! only — no TLS needed, no extra crates). Used by the engine (provider) and
 //! the thin client (`forge`).
 
@@ -95,10 +96,10 @@ async fn raw_request(
 }
 
 /// Simple request with fully-buffered body. Handles Content-Length AND
-/// `Transfer-Encoding: chunked` — the bridge's node adapter strips
+/// `Transfer-Encoding: chunked` — some servers strip
 /// content-length, so Node chunked-encodes every non-streaming response;
 /// without this decode the guardian parsed raw chunk-hex as JSON
-/// ("expected value at line 1 column 1") and killed a healthy bridge.
+/// ("expected value at line 1 column 1") and broke clients that assumed it.
 pub async fn request(base: &str, method: &str, path: &str, body: Option<&str>) -> HttpResult<(u16, String)> {
     let (status, _head, headers, mut reader) = raw_request(base, method, path, body, false).await?;
     let chunked = headers
@@ -153,7 +154,7 @@ where
     F: FnMut(&str, &str),
 {
     let (status, _head, headers, raw) = raw_request(base, "POST", path, Some(body), true).await?;
-    // SSE from the bridge is chunked too (same adapter) — decode on the fly,
+    // SSE is usually chunked too — decode on the fly,
     // line framing must see DECODED bytes or chunk sizes corrupt events.
     let chunked = headers
         .iter()
@@ -454,7 +455,7 @@ mod tests {
     #[test]
     fn chunked_hex_size_starting_with_letter() {
         // The exact field failure shape: first body byte was a hex digit.
-        let body = r#"{"ok":true,"service":"forge-bridge"}"#;
+        let body = r#"{"ok":true,"service":"forge-test"}"#;
         let raw = format!("{:x}\r\n{body}\r\n0\r\n\r\n", body.len());
         let decoded = decode_chunked(&raw);
         assert!(serde_json::from_str::<serde_json::Value>(&decoded).is_ok());
@@ -483,8 +484,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_decodes_chunked_json_like_the_bridge() {
-        let json = r#"{"ok":true,"service":"forge-bridge","version":"test"}"#;
+    async fn get_decodes_chunked_json() {
+        let json = r#"{"ok":true,"service":"forge-test","version":"test"}"#;
         let chunk = format!("{:x}\r\n{json}\r\n0\r\n\r\n", json.len());
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{chunk}"
@@ -495,7 +496,7 @@ mod tests {
         assert_eq!(status, 200);
         let v: serde_json::Value = serde_json::from_str(&body)
             .unwrap_or_else(|e| panic!("body not JSON ({e}): {body:?}"));
-        assert_eq!(v["service"], "forge-bridge");
+        assert_eq!(v["service"], "forge-test");
     }
 
     #[tokio::test]

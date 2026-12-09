@@ -2,20 +2,15 @@
   "name": "forge",
   "private": true,
   "version": "0.0.1",
-  "description": "FORGE — LMArena decides, FORGE writes.",
+  "description": "FORGE — a free, local-first coding agent on your own computer.",
   "scripts": {
-    "verify": "npm --prefix arena-bridge run verify --",
-    "inspect": "npm --prefix arena-bridge run inspect --",
-    "test": "npm --prefix arena-bridge run test --",
-    "typecheck": "npm --prefix arena-bridge run typecheck --",
     "lint:forbidden": "node ci/grep-forbidden.mjs",
     "lint:size": "node ci/bundle-size.mjs",
-    "ci": "npm run lint:forbidden && npm run typecheck && npm run test && npm run lint:size",
-    "gates": "node ci/grep-forbidden.mjs && pnpm -F arena-bridge exec tsc --noEmit && pnpm -F arena-bridge test && pnpm -F @forge/ui build && node ci/bundle-size.mjs",
+    "gates": "node ci/grep-forbidden.mjs && pnpm -F @forge/ui exec tsc --noEmit && pnpm -F @forge/ui build && node ci/bundle-size.mjs",
     "gates:fast": "node ci/grep-forbidden.mjs && node ci/bundle-size.mjs",
+    "test:runtime": "cargo test --manifest-path runtime/Cargo.toml",
     "build:desktop": "tauri build",
-    "dev:ui": "pnpm -F @forge/ui dev",
-    "clean": "node scripts/clean.mjs"
+    "dev:ui": "pnpm -F @forge/ui dev"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.0.0"

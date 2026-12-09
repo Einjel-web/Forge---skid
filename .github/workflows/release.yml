@@ -2,9 +2,9 @@ name: release
 
 # Full-app release (operator directive: the release must contain the
 # automated build of the whole process, no issue or error):
-# gates → bridge SEA → runtime release build → stage → Tauri NSIS →
-# smoke (/health + /ui + bridge exe) → package (setup + portable zip +
-# standalone bridge + SHA256SUMS) → GitHub release.
+# gates → runtime release build → stage → Tauri NSIS → install smoke
+# (/health + security guard + /ui render) → package (setup + SHA256SUMS)
+# → GitHub release.
 
 on:
   push:
@@ -26,17 +26,10 @@ jobs:
         run: npm install -g pnpm@10
       - name: Install dependencies
         run: pnpm install
-      - name: Gates (forbidden strings, bridge typecheck + selftests, UI build, bundle budget)
+      - name: Gates (forbidden strings, UI build, bundle budget)
         run: pnpm gates
-      - name: Bridge SEA (forge-bridge.exe)
-        run: pnpm -C arena-bridge run build:sea
-      - name: Bridge SEA smoke (version + selftest inside the exe)
-        shell: pwsh
-        run: |
-          & .\arena-bridge\dist\forge-bridge.exe version
-          if ($LASTEXITCODE -ne 0) { throw 'bridge version smoke failed' }
-          & .\arena-bridge\dist\forge-bridge.exe selftest
-          if ($LASTEXITCODE -ne 0) { throw 'bridge selftest smoke failed' }
+      - name: Runtime tests
+        run: cargo test --manifest-path runtime/Cargo.toml
       - name: Runtime release build (forge-runtime.exe + forge.exe)
         run: cargo build --release --manifest-path runtime/Cargo.toml --bins
       - name: Stage app resources (app/ + ui/ layout — one visible exe after install)
@@ -46,11 +39,9 @@ jobs:
           rm -rf src-tauri/app src-tauri/ui-dist
           mkdir -p src-tauri/app src-tauri/ui-dist
           cp target/release/forge-runtime.exe src-tauri/app/
-          cp arena-bridge/dist/forge-bridge.exe src-tauri/app/
           cp -r ui/dist/. src-tauri/ui-dist/
           # The placeholders committed for cargo check are replaced by real binaries.
           cp src-tauri/app/forge-runtime.exe src-tauri/forge-runtime.exe
-          cp src-tauri/app/forge-bridge.exe src-tauri/forge-bridge.exe
           ls -la src-tauri/app src-tauri/ui-dist | head -20
       - name: Tauri build (NSIS installer)
         run: pnpm exec tauri build
@@ -84,18 +75,12 @@ jobs:
           $found = Get-ChildItem $inst -Recurse -Depth 5 -Filter 'forge-runtime.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $found) { Die 'installed forge-runtime.exe not found' }
           $rt = $found.FullName
-          $found = Get-ChildItem $inst -Recurse -Depth 5 -Filter 'forge-bridge.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $found) { Die 'installed forge-bridge.exe not found' }
-          $bridge = $found.FullName
           $found = Get-ChildItem $inst -Recurse -Depth 5 -Filter 'index.html' -ErrorAction SilentlyContinue | Where-Object { $_.DirectoryName -match 'ui' } | Select-Object -First 1
           if (-not $found) { Die 'installed UI bundle not found' }
           $uiDir = $found.DirectoryName
 
-          & $bridge version | Out-Host
-          if ($LASTEXITCODE -ne 0) { Die "installed bridge exe failed (exit $LASTEXITCODE)" }
-
           # Persist the discovered paths for the next step.
-          $paths = @{ inst = $inst; rt = $rt; bridge = $bridge; ui = $uiDir } | ConvertTo-Json
+          $paths = @{ inst = $inst; rt = $rt; ui = $uiDir } | ConvertTo-Json
           Set-Content -Path 'install-paths.json' -Value $paths
           Write-Host "paths: $paths"
           Write-Host 'INSTALL STEP PASSED'
@@ -106,15 +91,9 @@ jobs:
           $ErrorActionPreference = 'Stop'
           function Die([string]$m) { Write-Host "::error::$m"; throw $m }
           $paths = Get-Content 'install-paths.json' -Raw | ConvertFrom-Json
-          $rt = $paths.rt; $bridge = $paths.bridge; $uiDir = $paths.ui
+          $rt = $paths.rt; $uiDir = $paths.ui
           Write-Host "runtime: $rt"; Write-Host "ui: $uiDir"
 
-          # NO FORGE_BRIDGE_EXTERNAL: exercise the user's real boot path —
-          # the runtime must answer /health immediately even while it spawns
-          # and supervises the managed bridge (bind-first contract).
-          # Headless for the gate only (set BEFORE the runtime spawns so the
-          # bridge inherits it); real machines run headed.
-          $env:FORGE_HEADLESS = '1'
           $env:FORGE_WORKSPACE = Join-Path $PWD 'smoke-ws'
           $env:FORGE_UI_DIR = $uiDir
           $env:FORGE_DATA_DIR = Join-Path $PWD 'smoke-data'
@@ -135,69 +114,15 @@ jobs:
           }
           Write-Host 'health: ok'
 
-          # The bridge is managed now (no FORGE_BRIDGE_EXTERNAL): the exact
-          # chain that failed in the field must come up on the install too.
-          $bok = $false
-          $bh = $null
-          for ($i = 0; $i -lt 180; $i++) {
-            try {
-              $bh = Invoke-RestMethod -Uri 'http://127.0.0.1:20140/health' -TimeoutSec 2
-              $bok = $true
-              break
-            } catch { Start-Sleep -Milliseconds 500 }
-          }
-          if (-not $bok) {
-            $blog = Get-Content (Join-Path $env:FORGE_DATA_DIR 'bridge.log') -Tail 40 -ErrorAction SilentlyContinue | Out-String
-            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-            Die "managed bridge never answered /health within 90s. bridge.log tail: $blog"
-          }
-          # QA contract: the body must be the JSON the runtime depends on —
-          # a plain-text 200 (or any drift) is exactly what silently killed
-          # bridges in the field while lenient clients stayed green.
-          if ($bh -is [string]) { Die "bridge /health is not JSON (got raw text): $bh" }
-          if ($bh.service -ne 'forge-bridge') { Die "bridge /health contract violated: $($bh | ConvertTo-Json -Compress)" }
-          Write-Host 'managed bridge: ok + JSON contract verified'
-
-          # THE field-failure gate: the RUNTIME's own Rust health client must
-          # see the bridge healthy (chunked decoding + JSON parse end-to-end).
-          # PowerShell handling chunked is not proof — only this is.
-          $rok = $false
-          $rh = $null
-          for ($i = 0; $i -lt 120; $i++) {
-            try {
-              $rh = Invoke-RestMethod -Uri 'http://127.0.0.1:20141/health' -TimeoutSec 2
-              if ($rh.bridge.healthy -eq $true) { $rok = $true; break }
-            } catch { }
-            Start-Sleep -Milliseconds 500
-          }
-          if (-not $rok) {
-            $blog = Get-Content (Join-Path $env:FORGE_DATA_DIR 'bridge.log') -Tail 40 -ErrorAction SilentlyContinue | Out-String
-            $rjson = if ($rh) { $rh | ConvertTo-Json -Compress } else { 'no runtime health response' }
-            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-            Die "runtime's Rust health client never saw the bridge healthy (the v1.0.4 field bug). runtime health: $rjson | bridge.log: $blog"
-          }
-          Write-Host 'rust-client bridge verdict: healthy — the exact field failure path passes'
-
-          # Browser-launch gate (v1.0.6): the bridge must open Chrome/Edge on
-          # the DEDICATED FORGE profile — never the user's real profile (the
-          # v1.0.5 'profile is in use' + DevTools-flag failures).
-          try {
-            $resp = Invoke-WebRequest -Uri 'http://127.0.0.1:20140/calibrate' -Method POST -ContentType 'application/json' -Body '{}' -UseBasicParsing -TimeoutSec 300
-            $cal = $resp.Content
-          } catch {
-            $cal = ''
-            if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $cal = $_.ErrorDetails.Message }
-            if (-not $cal) { $cal = $_.Exception.Message }
-          }
-          if ($cal -match 'profile is in use|Failed to launch Chrome|Timeout 180000ms exceeded|DevTools remote debugging|executable.*not found') {
-            Die "browser launch gate failed: $cal"
-          }
-          if ($cal -notmatch 'not-logged-in|calibrate-failed|"applied"|"ok"\s*:\s*true') {
-            Die "browser launch gate: unexpected response: $cal"
-          }
-          $prof = Join-Path $env:FORGE_DATA_DIR 'chrome-profile'
-          if (-not (Test-Path $prof)) { Die "dedicated FORGE profile dir was not created: $prof" }
-          Write-Host "browser launch gate: opened on dedicated profile ($prof)" 
+          # Security gates: a foreign Host header (DNS rebinding) and a
+          # cross-site POST must both be refused.
+          try { $r = Invoke-WebRequest -Uri 'http://127.0.0.1:20141/health' -Headers @{ Host = 'evil.example:20141' } -UseBasicParsing; $code = [int]$r.StatusCode } catch { $code = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { 0 } }
+          if ($code -ne 403) { Die "foreign Host header must be refused with 403 (got $code)" }
+          try { $r = Invoke-WebRequest -Uri 'http://127.0.0.1:20141/sessions' -Method POST -ContentType 'application/json' -Body '{}' -Headers @{ Origin = 'https://evil.example' } -UseBasicParsing; $code = [int]$r.StatusCode } catch { $code = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { 0 } }
+          if ($code -ne 403) { Die "cross-origin POST must be refused with 403 (got $code)" }
+          $listen = Get-NetTCPConnection -LocalPort 20141 -State Listen -ErrorAction SilentlyContinue
+          if ($listen | Where-Object { $_.LocalAddress -ne '127.0.0.1' }) { Die "runtime must listen on 127.0.0.1 only (found: $($listen.LocalAddress -join ', '))" }
+          Write-Host 'security gates: ok'
 
           $doc = Invoke-RestMethod -Uri 'http://127.0.0.1:20141/doctor' -TimeoutSec 15
           Write-Host "doctor: $($doc.status) (failed: $($doc.failed))"

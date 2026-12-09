@@ -12,18 +12,29 @@ export default defineConfig({
     strictPort: true,
     // Dev-only: browser mode is same-origin when served from the runtime at
     // /ui; the proxy exists solely for `vite dev` on :5173.
-    proxy: {
-      '/health': 'http://127.0.0.1:20141',
-      '/sessions': 'http://127.0.0.1:20141',
-      '/events': 'http://127.0.0.1:20141',
-      '/permission': 'http://127.0.0.1:20141',
-      '/models': 'http://127.0.0.1:20141',
-      '/checkpoints': 'http://127.0.0.1:20141',
-      '/diagnostics': 'http://127.0.0.1:20141',
-      '/doctor': 'http://127.0.0.1:20141',
-      '/cost': 'http://127.0.0.1:20141',
-      '/calibrate': 'http://127.0.0.1:20141',
-    },
+    // The runtime only accepts its own Host/Origin, so the dev proxy presents
+    // itself as http://127.0.0.1:20141.
+    proxy: Object.fromEntries(
+      [
+        '/health',
+        '/sessions',
+        '/events',
+        '/permission',
+        '/models',
+        '/settings',
+        '/checkpoints',
+        '/diagnostics',
+        '/doctor',
+        '/cost',
+      ].map((p) => [
+        p,
+        {
+          target: 'http://127.0.0.1:20141',
+          changeOrigin: true,
+          headers: { origin: 'http://127.0.0.1:20141' },
+        },
+      ]),
+    ),
   },
   build: {
     outDir: 'dist',

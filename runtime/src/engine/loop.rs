@@ -1,7 +1,9 @@
-//! The turn loop (§6.1) — the authoritative transcript is FORGE's, never the
-//! DOM. Repair budget ≤2/turn → pause `model-format-drift`. Bridge failures
-//! pause immediately with zero retries; 429 sleeps and retries ≤5. Paused is
-//! resumable; the session log is append-only.
+//! The turn loop. The authoritative transcript is FORGE's session log. Each
+//! turn asks the provider chain (`llm.rs`) for the next step, executes the
+//! returned tool calls through the permission gate, and feeds the results
+//! back. A reply without tool calls is the final answer. Malformed calls get
+//! a repair prompt (budget 2 per turn → pause). Rate limits sleep and retry;
+//! provider outages pause the session with the reason. Paused is resumable.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,52 +11,47 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use crate::engine::llm::{Call, ChatError, Llm, Reply};
 use crate::engine::permissions::{self, Decision};
-use crate::engine::local::{self as local_planner, LocalPlanner};
-use crate::engine::provider::{self, Bridge, BridgeReply, ChatError, Parse};
-use crate::engine::session::{Msg, PendingPermission, SessionCell, Status};
+use crate::engine::session::{Msg, PendingPermission, SessionCell, Status, ToolCallRec};
 use crate::state::AppState;
 use crate::tools::{self, ToolCtx};
 
-const MAX_TURNS: u32 = 40;
+const MAX_TURNS: u32 = 60;
 const MAX_REPAIRS: u32 = 2;
-const RATE_LIMIT_RETRIES: u32 = 5;
-const COMPACT_THRESHOLD: usize = 24_000; // estimated tokens
+const RATE_LIMIT_RETRIES: u32 = 6;
+const COMPACT_THRESHOLD: usize = 60_000; // estimated tokens
 const KEEP_RECENT: usize = 12;
 
-pub const DEFAULT_REPAIR_PROMPT: &str = "Your previous reply did not contain exactly one fenced tool call block (tagged for FORGE) or a DONE: line. Reply again with exactly ONE fenced block and nothing else — no prose around it. Wait for RESULT before your next call.";
+pub const REPAIR_PROMPT: &str = "Your previous reply tried to call a tool but the call could not be read. \
+Call the tool again with valid arguments (one call per tool-call block), or, if the task is finished, reply with your final answer and no tool call.";
+
+pub const COMPACTION_INSTRUCTION: &str = "Summarize the conversation so far so the work can continue from the summary alone: \
+the task goal, decisions made, files touched (with paths), what remains to do, and any errors still open. Be concise and complete. Plain text only.";
 
 pub struct EngineDeps {
-    pub bridge: Bridge,
+    pub llm: Arc<Llm>,
     pub checkpoints_root: PathBuf,
-    /// Refreshed from the bridge once it answers (background task);
-    /// built-in wording until then — never blocks startup.
-    pub repair_prompt: std::sync::RwLock<String>,
 }
 
-/// Bridge messages: FORGE's transcript → wire format (tool results become
-/// ordinary user messages carrying the RESULT line, §4.4).
-fn wire_messages(msgs: &[Msg]) -> Vec<Value> {
-    msgs.iter()
-        .map(|m| {
-            json!({
-                "role": if m.role == "tool" { "user" } else { m.role.as_str() },
-                "content": m.content,
-            })
-        })
-        .collect()
-}
-
-/// Which planner serves this turn: the LMArena bridge, or a detected local
-/// OpenAI-compatible server when the bridge is unavailable (v1.0.6).
-enum Planner {
-    Bridge,
-    Local(LocalPlanner),
+/// System prompt for every turn.
+pub fn system_prompt(workspace: &str) -> String {
+    let os = if cfg!(windows) { "Windows (commands run in cmd.exe)" } else { "a Unix-like OS (commands run in sh)" };
+    format!(
+        "You are FORGE, a coding agent running on the user's computer. You work by calling tools that read and \
+change files and run commands in the workspace, then you continue from their results.\n\n\
+Workspace: {workspace}\nOperating system: {os}\n\n\
+Rules:\n\
+- Read the relevant files before editing them. Edits must match the existing text exactly once.\n\
+- Prefer small, verifiable steps. After changing code, run the project's tests or build when they exist.\n\
+- If a tool result is an error, adapt; never repeat a failing call unchanged.\n\
+- Some calls need the user's approval; a denial is a decision, not an error to retry around.\n\
+- Paths are relative to the workspace unless absolute. Do not touch files outside it.\n\
+- When the task is complete, reply with a short summary of what you did and how you verified it, with no tool call."
+    )
 }
 
 pub async fn run_session(state: Arc<AppState>, cell: Arc<SessionCell>, deps: Arc<EngineDeps>) {
-    let id = cell.data.read().await.id.clone();
-    let mut call_n: u64 = cell.data.read().await.messages.iter().filter(|m| m.role == "tool").count() as u64;
     let mut repairs: u32 = 0;
     let mut turn: u32 = 0;
     let mut rate_retries: u32 = 0;
@@ -63,277 +60,239 @@ pub async fn run_session(state: Arc<AppState>, cell: Arc<SessionCell>, deps: Arc
     loop {
         turn += 1;
         if turn > MAX_TURNS {
-            pause(&cell, "turn budget exhausted").await;
+            pause(&cell, "turn budget exhausted — resume to continue").await;
+            return;
+        }
+        if take_cancel(&cell, "paused by operator").await {
             return;
         }
 
-        // Cancel (Esc / pause button) checked between turns (§7.4 Esc → pause).
-        let cancelled = cell.data.read().await.cancel;
-        if cancelled {
-            let mut s = cell.data.write().await;
-            s.cancel = false;
-            s.status = Status::Paused {
-                reason: "paused by operator".into(),
-            };
-            s.pending = None;
-            s.touch();
-            cell.log_status(&s.status);
-            cell.emit(json!({"type": "status", "status": s.status.clone()}));
-            drop(s);
-            return;
-        }
-
-        // The bridge must answer before we drive a turn. First launch can
-        // take a while (the bridge materializes its browser bundle), so be
-        // patient instead of failing blind. When it never comes up, fall back
-        // to a detected LOCAL planner ("the local AI will do the local jobs");
-        // only when neither exists do we pause — with the guardian's own
-        // reason + bridge.log tail (auto-resumed when the bridge returns).
-        let planner = match wait_for_bridge(&state, &deps).await {
-            Ok(()) => {
-                *state.planner.write().await = "bridge".to_string();
-                Planner::Bridge
-            }
-            Err(e) => match local_planner::detect().await {
-                Some(lp) => {
-                    let label = format!("local:{} ({})", lp.base, lp.model);
-                    state.ring.push(
-                        "warn",
-                        "engine",
-                        format!("bridge unavailable ({e}) — local planner takes over: {label}"),
-                    );
-                    state.emit_global(json!({"type": "planner", "mode": "local", "base": lp.base, "model": lp.model}));
-                    *state.planner.write().await = label;
-                    Planner::Local(lp)
-                }
-                None => {
-                    pause(
-                        &cell,
-                        &format!("bridge-down: {e}\nno local planner detected either — install Ollama (or any OpenAI-compatible server) for offline turns, or fix the bridge"),
-                    )
-                    .await;
-                    return;
-                }
-            },
-        };
-
-        // Compaction pass (§6.1): one bridge call, same throttle, before chat.
+        // Compaction: long transcripts are summarized before the next turn.
         {
             let s = cell.data.read().await;
             let est = s.est_tokens() as usize;
-            if est > COMPACT_THRESHOLD && s.messages.len() > KEEP_RECENT + 4 && turn.saturating_sub(last_compact_turn) > 3 {
-                drop(s);
-                match compact(&state, &cell, &deps, &planner).await {
+            let due = est > COMPACT_THRESHOLD
+                && s.messages.len() > KEEP_RECENT + 4
+                && turn.saturating_sub(last_compact_turn) > 3;
+            drop(s);
+            if due {
+                match compact(&cell, &deps).await {
                     Ok(()) => last_compact_turn = turn,
-                    Err(ChatError::RateLimited { retry_after_secs }) => {
-                        tokio::time::sleep(Duration::from_secs(retry_after_secs)).await;
-                    }
-                    Err(e) => {
-                        pause_bridge(&state, &cell, &e).await;
-                        return;
-                    }
+                    Err(e) => state.ring.push("warn", "engine", format!("compaction skipped: {e}")),
                 }
             }
         }
 
-        // One planner call (throttled by the bridge). Esc/pause during a
-        // stream drops the connection — the partial stream is discarded (§7.4),
-        // never spliced into the transcript.
-        let (wire, workspace, conversation) = {
+        let (msgs, workspace) = {
             let s = cell.data.read().await;
-            (
-                wire_messages(&s.messages),
-                s.workspace.display().to_string(),
-                s.id.clone(),
-            )
+            (s.messages.clone(), s.workspace.display().to_string())
         };
-        let cell_emit = Arc::clone(&cell);
-        let chat_fut = async {
-            match &planner {
-                Planner::Bridge => deps
-                    .bridge
-                    .chat(&conversation, &wire, &workspace, "chat", repairs, |d| {
-                        cell_emit.emit(json!({"type": "delta", "text": d}));
-                    })
-                    .await,
-                Planner::Local(lp) => {
-                    let reply = lp.chat(&wire).await?;
-                    // No streaming from a local server — surface the whole
-                    // reply as one delta so the UI still shows the text.
-                    cell_emit.emit(json!({"type": "delta", "text": reply.text}));
-                    Ok(reply)
-                }
-            }
-        };
+        let system = system_prompt(&workspace);
+        let chat_fut = deps.llm.chat(&system, &msgs, true);
         let chat_res = tokio::select! {
             r = chat_fut => Some(r),
             _ = cell.wake.notified() => None,
         };
-        let reply: BridgeReply = match chat_res {
+        let reply: Reply = match chat_res {
             None => {
-                // Woken mid-call: only pause requests land here.
-                let mut s = cell.data.write().await;
-                if s.cancel {
-                    s.cancel = false;
-                    s.status = Status::Paused {
-                        reason: "paused by operator (stream discarded)".into(),
-                    };
-                    s.pending = None;
-                    s.touch();
-                    cell.log_status(&s.status);
-                    cell.emit(json!({"type": "status", "status": s.status.clone()}));
-                    drop(s);
+                // Woken mid-call: a pause request (the reply is discarded).
+                if take_cancel(&cell, "paused by operator (reply discarded)").await {
                     return;
                 }
-                continue; // spurious wake → re-issue the call
-            }
-            Some(Ok(r)) => r,
-            Some(Err(ChatError::RateLimited { retry_after_secs })) => {
-                rate_retries += 1;
-                if rate_retries > RATE_LIMIT_RETRIES {
-                    pause(&cell, "rate limited — bridge retries exhausted (§6.6)").await;
-                    return;
-                }
-                tokio::time::sleep(Duration::from_secs(retry_after_secs.max(3))).await;
-                turn -= 1; // same turn retried
+                turn -= 1;
                 continue;
             }
-            Some(Err(e)) => {
-                // Selector failure / logged out / bridge down → pause immediately,
-                // zero retries (§6.6).
-                pause_bridge(&state, &cell, &e).await;
+            Some(Ok(r)) => r,
+            Some(Err(ChatError::RateLimited { retry_after_secs, detail })) => {
+                rate_retries += 1;
+                if rate_retries > RATE_LIMIT_RETRIES {
+                    pause(
+                        &cell,
+                        &format!(
+                            "rate-limited: every configured provider is at its limit ({detail}). Resume later, \
+                             or add another provider in Settings."
+                        ),
+                    )
+                    .await;
+                    return;
+                }
+                let wait = retry_after_secs.clamp(3, 90);
+                cell.emit(json!({"type": "rate_limited", "retry_in_secs": wait, "detail": detail}));
+                state.ring.push("warn", "provider", format!("rate limited, retrying in {wait}s: {detail}"));
+                // Sleep, but wake immediately on pause.
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
+                    _ = cell.wake.notified() => {}
+                }
+                turn -= 1;
+                continue;
+            }
+            Some(Err(ChatError::Down { code, message })) => {
+                state.ring.push("error", "provider", format!("{code}: {message}"));
+                cell.emit(json!({"type": "error", "code": code, "message": message}));
+                pause(&cell, &format!("{code}: {message}")).await;
                 return;
             }
         };
         rate_retries = 0;
 
-        // Account usage (estimated from the bridge; never claimed as measured).
+        // Which provider answered — always visible, fallbacks included.
+        let label = format!("{} · {}", reply.provider, reply.model);
+        *state.last_provider.write().await = label.clone();
+        cell.emit(json!({
+            "type": "provider",
+            "provider": reply.provider,
+            "model": reply.model,
+            "fallback_from": reply.fallback_from,
+        }));
+        if !reply.fallback_from.is_empty() {
+            state.ring.push(
+                "warn",
+                "provider",
+                format!("served by {label} after: {}", reply.fallback_from.join(" | ")),
+            );
+        }
+
         {
             let mut s = cell.data.write().await;
-            s.tokens_in += reply.input_est;
-            s.tokens_out += reply.output_est;
+            s.tokens_in += reply.input_tokens;
+            s.tokens_out += reply.output_tokens;
             s.touch();
             cell.append_log(&json!({"type": "tokens", "in": s.tokens_in, "out": s.tokens_out}));
         }
-        cell.emit(json!({"type": "tokens", "in": reply.input_est, "out": reply.output_est}));
+        cell.emit(json!({"type": "tokens", "in": reply.input_tokens, "out": reply.output_tokens}));
 
-        match reply.parse {
-            Parse::Done => {
-                if !reply.text.trim().is_empty() {
-                    push(&cell, Msg::assistant(reply.text)).await;
-                }
-                finish(&cell, Status::Done).await;
+        if let Some(reason) = reply.invalid.clone() {
+            repairs += 1;
+            if !reply.text.trim().is_empty() {
+                push(&cell, Msg::assistant(reply.text.clone())).await;
+            }
+            if repairs > MAX_REPAIRS {
+                pause(&cell, &format!("model-format-drift — the model kept sending unreadable tool calls ({reason})")).await;
                 return;
             }
-            Parse::Invalid { reason } => {
-                repairs += 1;
-                if !reply.text.trim().is_empty() {
-                    push(&cell, Msg::assistant(reply.text)).await;
-                }
-                if repairs > MAX_REPAIRS {
-                    pause(&cell, "model-format-drift — repair budget exhausted").await;
+            push(&cell, Msg::user(format!("{REPAIR_PROMPT}\n\n(reason: {reason})"))).await;
+            continue;
+        }
+
+        if reply.calls.is_empty() {
+            if !reply.text.trim().is_empty() {
+                push(&cell, Msg::assistant(reply.text)).await;
+            }
+            finish(&cell, Status::Done).await;
+            return;
+        }
+
+        repairs = 0;
+        let recs: Vec<ToolCallRec> = reply
+            .calls
+            .iter()
+            .map(|c| ToolCallRec { id: c.id.clone(), name: c.name.clone(), arguments: c.input.clone() })
+            .collect();
+        push(&cell, Msg::assistant_calls(reply.text.clone(), recs)).await;
+
+        for call in &reply.calls {
+            // A pause between calls stops the batch; unanswered calls are
+            // dropped from the wire on resume (see llm::wire_messages).
+            if cell.data.read().await.cancel {
+                if take_cancel(&cell, "paused by operator").await {
                     return;
                 }
-                let rp = deps
-                    .repair_prompt
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                let repair = format!("{rp}\n\n(reason: {reason})");
-                push(&cell, Msg::user(repair)).await;
-                continue;
             }
-            Parse::Missing => {
-                repairs += 1;
-                if repairs > MAX_REPAIRS {
-                    pause(&cell, "model-format-drift — no parseable block").await;
-                    return;
-                }
-                let rp = deps
-                    .repair_prompt
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                push(&cell, Msg::user(rp)).await;
-                continue;
-            }
-            Parse::Call { tool, input } => {
-                repairs = 0;
-                if !reply.text.trim().is_empty() {
-                    push(&cell, Msg::assistant(reply.text)).await;
-                }
-                call_n += 1;
-                let call_id = format!("c{call_n}");
-
-                // Task (subagent) is engine-owned (§6.2 session/meta class).
-                if tool == "Task" {
-                    let result = run_subagent(&state, &cell, &input).await;
-                    deliver(&cell, &call_id, "Task", result).await;
-                    continue;
-                }
-
-                let validated = match tools::validate(&tool, &input) {
-                    Ok(map) => map,
-                    Err(e) => {
-                        deliver(&cell, &call_id, &tool, Err(e)).await;
-                        continue;
-                    }
-                };
-
-                // Permission gate (§6.2) — prompts pause the loop, never fail open.
-                let mode = cell.data.read().await.mode.clone();
-                let always = cell.data.read().await.always_allow.clone();
-                let decision = permissions::gate(&mode, &tool, &input, &always);
-                let allowed = match decision {
-                    Decision::Allow => true,
-                    Decision::Denied { by } => {
-                        deliver(&cell, &call_id, &tool, Err(format!("denied by {by}"))).await;
-                        continue;
-                    }
-                    Decision::NeedPrompt => {
-                        if !wait_permission(&cell, &call_id, &tool, &input).await {
-                            // Operator paused/cancelled while the modal was open.
-                            return;
-                        }
-                        let mut s = cell.data.write().await;
-                        let d = s.decision.take().unwrap_or_else(|| "deny".into());
-                        if d == "always" {
-                            s.always_allow.insert(tool.clone());
-                        }
-                        let allowed_now = d == "allow-once" || d == "always";
-                        s.status = Status::Running;
-                        s.pending = None;
-                        s.touch();
-                        cell.log_status(&s.status);
-                        cell.emit(json!({"type": "status", "status": s.status.clone()}));
-                        allowed_now
-                    }
-                };
-                if !allowed {
-                    deliver(&cell, &call_id, &tool, Err("denied by operator".into())).await;
-                    continue;
-                }
-
-                // Execute (§6.3/§6.4/§6.5 live inside the tools).
-                cell.emit(json!({"type": "tool_start", "call_id": call_id, "tool": tool, "input": preview_input(&input)}));
-                let t0 = std::time::Instant::now();
-                let workspace = cell.data.read().await.workspace.clone();
-                let session_id = cell.data.read().await.id.clone();
-                let ctx = ToolCtx {
-                    workspace,
-                    checkpoints_root: deps.checkpoints_root.clone(),
-                    session_id,
-                    todos: Arc::clone(&cell.data.read().await.todos),
-                };
-                let res = tools::execute(&tool, &validated, &ctx).await;
-                let ms = t0.elapsed().as_millis() as u64;
-                cell.emit(json!({"type": "tool_end", "call_id": call_id, "tool": tool, "ok": res.ok, "ms": ms, "summary": res.summary}));
-                let verdict = if res.ok { "ok" } else { "error" };
-                let line = format!("RESULT {call_id} {tool} {verdict} — {}", res.summary);
-                deliver_line(&cell, &call_id, &tool, line, res.ok).await;
+            if !run_call(&state, &cell, &deps, call).await {
+                return; // paused while a permission prompt was open
             }
         }
     }
+}
+
+/// Execute one tool call end to end. Returns false when the session paused.
+async fn run_call(state: &Arc<AppState>, cell: &Arc<SessionCell>, deps: &EngineDeps, call: &Call) -> bool {
+    let tool = call.name.as_str();
+    let call_id = call.id.as_str();
+    let input = &call.input;
+
+    // Task (subagent) is engine-owned.
+    if tool == "Task" {
+        let result = run_subagent(state, cell, input).await;
+        deliver(cell, call_id, "Task", result).await;
+        return true;
+    }
+
+    let validated = match tools::validate(tool, input) {
+        Ok(map) => map,
+        Err(e) => {
+            deliver(cell, call_id, tool, Err(e)).await;
+            return true;
+        }
+    };
+
+    // Permission gate — prompts pause the loop, never fail open.
+    let (mode, always) = {
+        let s = cell.data.read().await;
+        (s.mode.clone(), s.always_allow.clone())
+    };
+    let allowed = match permissions::gate(&mode, tool, input, &always) {
+        Decision::Allow => true,
+        Decision::Denied { by } => {
+            deliver(cell, call_id, tool, Err(format!("denied by {by}"))).await;
+            return true;
+        }
+        Decision::NeedPrompt => {
+            if !wait_permission(cell, call_id, tool, input).await {
+                return false;
+            }
+            let mut s = cell.data.write().await;
+            let d = s.decision.take().unwrap_or_else(|| "deny".into());
+            if d == "always" {
+                s.always_allow.insert(permissions::always_key(tool, input));
+            }
+            let allowed_now = d == "allow-once" || d == "always";
+            s.status = Status::Running;
+            s.pending = None;
+            s.touch();
+            cell.log_status(&s.status);
+            cell.emit(json!({"type": "status", "status": s.status.clone()}));
+            allowed_now
+        }
+    };
+    if !allowed {
+        deliver(cell, call_id, tool, Err("denied by the user".into())).await;
+        return true;
+    }
+
+    cell.emit(json!({"type": "tool_start", "call_id": call_id, "tool": tool, "input": preview_input(input)}));
+    let t0 = std::time::Instant::now();
+    let ctx = {
+        let s = cell.data.read().await;
+        ToolCtx {
+            workspace: s.workspace.clone(),
+            checkpoints_root: deps.checkpoints_root.clone(),
+            session_id: s.id.clone(),
+            todos: Arc::clone(&s.todos),
+        }
+    };
+    let res = tools::execute(tool, &validated, &ctx).await;
+    let ms = t0.elapsed().as_millis() as u64;
+    cell.emit(json!({"type": "tool_end", "call_id": call_id, "tool": tool, "ok": res.ok, "ms": ms, "summary": res.summary}));
+    let verdict = if res.ok { "ok" } else { "error" };
+    push(cell, Msg::tool(call_id, tool, format!("RESULT {call_id} {tool} {verdict} — {}", res.summary))).await;
+    true
+}
+
+/// If a pause was requested, apply it and return true.
+async fn take_cancel(cell: &Arc<SessionCell>, reason: &str) -> bool {
+    let mut s = cell.data.write().await;
+    if !s.cancel {
+        return false;
+    }
+    s.cancel = false;
+    s.status = Status::Paused { reason: reason.into() };
+    s.pending = None;
+    s.touch();
+    cell.log_status(&s.status);
+    cell.emit(json!({"type": "status", "status": s.status.clone()}));
+    true
 }
 
 fn preview_input(input: &Value) -> Value {
@@ -369,17 +328,11 @@ async fn push(cell: &Arc<SessionCell>, msg: Msg) {
 }
 
 async fn deliver(cell: &Arc<SessionCell>, call_id: &str, tool: &str, result: Result<String, String>) {
-    let (line, ok) = match result {
-        Ok(s) => (format!("RESULT {call_id} {tool} ok — {s}"), true),
-        Err(e) => (format!("RESULT {call_id} {tool} error — {e}"), false),
+    let line = match result {
+        Ok(s) => format!("RESULT {call_id} {tool} ok — {s}"),
+        Err(e) => format!("RESULT {call_id} {tool} error — {e}"),
     };
-    deliver_line(cell, call_id, tool, line, ok).await;
-}
-
-async fn deliver_line(cell: &Arc<SessionCell>, call_id: &str, tool: &str, line: String, ok: bool) {
-    let msg = Msg::tool(call_id, tool, line);
-    push(cell, msg).await;
-    let _ = ok;
+    push(cell, Msg::tool(call_id, tool, line)).await;
 }
 
 async fn finish(cell: &Arc<SessionCell>, status: Status) {
@@ -404,69 +357,11 @@ async fn pause(cell: &Arc<SessionCell>, reason: &str) {
     cell.emit(json!({"type": "paused", "reason": reason}));
 }
 
-async fn pause_bridge(state: &AppState, cell: &Arc<SessionCell>, err: &ChatError) {
-    let (code, message) = match err {
-        ChatError::Down { code, message } => (code.clone(), message.clone()),
-        ChatError::RateLimited { retry_after_secs } => (
-            "rate-limited".to_string(),
-            format!("retry after {retry_after_secs}s"),
-        ),
-    };
-    let mut reason = format!("{code}: {message}");
-    if code == "bridge-down" {
-        // The raw socket error explains nothing — attach what the guardian
-        // knows (spawn failures, restart budget) and the bridge's own output.
-        let note = state.bridge.read().await.reason.clone();
-        let tail = crate::state::bridge_log_tail(&state.config.data_dir, 500);
-        reason = format!("{reason}\n guardian: {note}");
-        if !tail.trim().is_empty() {
-            reason = format!("{reason}\n bridge.log: {tail}");
-        }
-    }
-    let emit_msg = reason.clone();
-    cell.emit(json!({"type": "error", "code": code, "message": emit_msg}));
-    pause(cell, &reason).await;
-}
-
-/// Wait for the bridge to answer /health (patient, bounded) — never a blind
-/// instant failure on first launch, never an infinite hang.
-async fn wait_for_bridge(state: &AppState, deps: &EngineDeps) -> Result<(), String> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    loop {
-        if provider::health(deps.bridge.port).await.is_ok() {
-            return Ok(());
-        }
-        {
-            let b = state.bridge.read().await;
-            if b.red {
-                return Err(format!(
-                    "bridge is red after {} restart(s): {}",
-                    b.restarts, b.reason
-                ));
-            }
-        }
-        if tokio::time::Instant::now() >= deadline {
-            let note = state.bridge.read().await.reason.clone();
-            let tail = crate::state::bridge_log_tail(&state.config.data_dir, 500);
-            let mut msg = format!("bridge not answering after 60s — last status: {note}");
-            if !tail.trim().is_empty() {
-                msg = format!("{msg}\n bridge.log: {tail}");
-            }
-            return Err(msg);
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-}
-
 /// Returns true when a decision was recorded; false when cancelled/paused.
-async fn wait_permission(
-    cell: &Arc<SessionCell>,
-    call_id: &str,
-    tool: &str,
-    input: &Value,
-) -> bool {
+async fn wait_permission(cell: &Arc<SessionCell>, call_id: &str, tool: &str, input: &Value) -> bool {
     let preview = permissions::preview_for(tool, input);
     let class = tools::class_of(tool).to_string();
+    let always_label = permissions::always_label(tool, input);
     {
         let mut s = cell.data.write().await;
         s.status = Status::WaitingPermission;
@@ -475,26 +370,24 @@ async fn wait_permission(
             call_id: call_id.to_string(),
             tool: tool.to_string(),
             input: input.clone(),
-            preview,
+            preview: preview.clone(),
             class: class.clone(),
         });
         s.touch();
         cell.log_status(&s.status);
-        let status_event = s.status.clone();
-        let preview_now = s.pending.as_ref().map(|p| p.preview.clone()).unwrap_or_default();
-        cell.emit(json!({"type": "status", "status": status_event}));
+        cell.emit(json!({"type": "status", "status": s.status.clone()}));
         cell.emit(json!({
             "type": "permission",
             "call_id": call_id,
             "tool": tool,
             "class": class,
             "input": preview_input(input),
-            "preview": preview_now,
+            "preview": preview,
+            "always_label": always_label,
         }));
     }
     loop {
-        // Notify stores a permit even if the POST lands before we await (§9:
-        // nothing is lost).
+        // Notify stores a permit even if the POST lands before we await.
         cell.wake.notified().await;
         let mut s = cell.data.write().await;
         if s.cancel {
@@ -514,33 +407,15 @@ async fn wait_permission(
     }
 }
 
-/// Compaction (§6.1): one bridge call; older messages collapse into a single
-/// summary message; recent turns are kept verbatim.
-async fn compact(
-    state: &Arc<AppState>,
-    cell: &Arc<SessionCell>,
-    deps: &EngineDeps,
-    planner: &Planner,
-) -> Result<(), ChatError> {
-    let (wire, workspace, conversation) = {
+/// Compaction: one plain-text model call; older messages collapse into a
+/// summary, the most recent ones are kept verbatim.
+async fn compact(cell: &Arc<SessionCell>, deps: &EngineDeps) -> Result<(), ChatError> {
+    let (mut msgs, workspace) = {
         let s = cell.data.read().await;
-        (
-            wire_messages(&s.messages),
-            s.workspace.display().to_string(),
-            s.id.clone(),
-        )
+        (s.messages.clone(), s.workspace.display().to_string())
     };
-    let cell_emit = Arc::clone(cell);
-    let reply = match planner {
-        Planner::Bridge => {
-            deps.bridge
-                .chat(&conversation, &wire, &workspace, "compaction", 0, |d| {
-                    cell_emit.emit(json!({"type": "delta", "text": d}));
-                })
-                .await?
-        }
-        Planner::Local(lp) => lp.chat(&wire).await?,
-    };
+    msgs.push(Msg::user(COMPACTION_INSTRUCTION));
+    let reply = deps.llm.chat(&system_prompt(&workspace), &msgs, false).await?;
     let summary = reply.text.trim();
     if summary.is_empty() {
         return Ok(());
@@ -554,13 +429,12 @@ async fn compact(
     s.touch();
     cell.append_log(&json!({"type": "compaction", "ts": crate::engine::session::now(), "tokens_est": s.est_tokens()}));
     cell.emit(json!({"type": "compacted", "tokens_est": s.est_tokens()}));
-    let _ = state;
     Ok(())
 }
 
-/// Task tool (§6.2): spawn a linked child session — `explore` runs read-only
+/// Task tool: spawn a linked child session — `explore` runs read-only
 /// (plan mode), `general-purpose` inherits the parent's mode. The parent waits
-/// for the child's final text; both sessions are fully visible in /sessions.
+/// for the child's final text; both sessions are visible in /sessions.
 async fn run_subagent(state: &Arc<AppState>, cell: &Arc<SessionCell>, input: &Value) -> Result<String, String> {
     let description = input
         .get("description")

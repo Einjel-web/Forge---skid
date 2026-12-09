@@ -1,5 +1,4 @@
 packages:
-  - arena-bridge
   - ui
 
 # pnpm 10 blocks dependency build scripts by default; esbuild (vite) needs

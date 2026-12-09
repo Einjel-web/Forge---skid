@@ -1,4 +1,4 @@
-//! Diagnostics ring buffer (§9): uncaught errors, long tasks, bridge state,
+//! Diagnostics ring buffer (§9): uncaught errors, long tasks, provider state,
 //! UI-copied diagnostics. Always observable — Settings → Diagnostics reads it.
 
 use std::collections::VecDeque;

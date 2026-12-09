@@ -37,7 +37,7 @@ export default function Composer({ onNewTask }: { onNewTask: () => void }) {
           onClick={onNewTask}
           className="mb-2 w-full rounded-lg border border-dashed border-zinc-700 px-4 py-3 text-sm text-zinc-500 hover:border-amber-500/50 hover:text-amber-400"
         >
-          Start your first task — it runs against your LMArena session, on this machine.
+          Start your first task — FORGE works in your workspace, on this machine.
         </button>
       )}
       <div className="flex items-end gap-2 rounded-xl border border-zinc-800 bg-zinc-900/70 p-2 focus-within:border-zinc-600">
@@ -96,11 +96,11 @@ export default function Composer({ onNewTask }: { onNewTask: () => void }) {
       </div>
       <div className="mt-1 flex justify-between px-1 text-[10px] text-zinc-600">
         <span>
-          mode: {session?.mode ?? MODES[0]} · messages are sent to LMArena — only read files you mean the
-          model to see
+          mode: {session?.mode ?? MODES[0]} · files the agent reads are sent to your model provider
+          (nothing leaves this machine with Ollama)
         </span>
         <span>
-          tokens est. {useApp.getState().tokens.in}↑ {useApp.getState().tokens.out}↓
+          tokens {useApp.getState().tokens.in}↑ {useApp.getState().tokens.out}↓
         </span>
       </div>
     </div>

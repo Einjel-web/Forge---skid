@@ -117,6 +117,27 @@ function applyEvent(s: State, e: UiEvent): Partial<State> {
       };
     case 'paused':
       return { items: [...s.items, { kind: 'banner', level: 'info', text: `paused — ${e.reason}` }] };
+    case 'rate_limited':
+      return {
+        items: [
+          ...s.items,
+          { kind: 'banner', level: 'info', text: `rate-limited — retrying in ${String(e.retry_in_secs)}s` },
+        ],
+      };
+    case 'provider': {
+      const from = Array.isArray(e.fallback_from) ? (e.fallback_from as string[]) : [];
+      if (from.length === 0) return {};
+      return {
+        items: [
+          ...s.items,
+          {
+            kind: 'banner',
+            level: 'info',
+            text: `answered by ${String(e.provider)} (${String(e.model)}) after: ${from.join(' | ')}`,
+          },
+        ],
+      };
+    }
     case 'done':
       return { streaming: '' };
     default:
@@ -180,6 +201,8 @@ export const useApp = create<State>((set, get) => ({
         const patch = applyEvent(get(), e);
         if (Object.keys(patch).length > 0) set(patch as Partial<State>);
         if (e.type === 'status' || e.type === 'session.status') void get().refreshSessions();
+        // Which model served the turn (and any fallback) shows in the title bar.
+        if (e.type === 'provider') void get().load();
       }, id);
     } catch (e) {
       set({ toast: e instanceof Error ? e.message : String(e) });

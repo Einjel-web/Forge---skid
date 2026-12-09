@@ -6,7 +6,6 @@ pub mod bash;
 pub mod fs_tx;
 pub mod sandbox;
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -170,6 +169,83 @@ pub async fn execute(tool: &str, input: &Map<String, Value>, ctx: &ToolCtx) -> E
         Ok(s) => ExecResult::ok(s),
         Err(e) => ExecResult::err(e),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Native tool-calling definitions (OpenAI `tools` shape). Kept in lockstep with
+// `schema()` above by the `specs_match_schema` test. WebSearch is not offered:
+// this build has no search backend, so advertising it would only waste turns.
+// ---------------------------------------------------------------------------
+
+fn func(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": properties,
+                "required": required,
+            }
+        }
+    })
+}
+
+/// The tool list sent to providers with native tool calling.
+pub fn tool_specs() -> Vec<Value> {
+    let s = |d: &str| json!({"type": "string", "description": d});
+    let n = |d: &str| json!({"type": "integer", "description": d});
+    vec![
+        func("Read", "Read a text file in the workspace. Returns numbered lines.",
+            json!({"file_path": s("Path relative to the workspace, or absolute inside it"),
+                   "offset": n("1-based first line to return"),
+                   "limit": n("Maximum number of lines to return")}),
+            &["file_path"]),
+        func("Write", "Create or overwrite a file with the given content.",
+            json!({"file_path": s("Path relative to the workspace"), "content": s("Full new file content")}),
+            &["file_path", "content"]),
+        func("Edit", "Replace one exact, unique occurrence of old_string with new_string in a file.",
+            json!({"file_path": s("Path relative to the workspace"),
+                   "old_string": s("Exact text to replace; must occur exactly once"),
+                   "new_string": s("Replacement text")}),
+            &["file_path", "old_string", "new_string"]),
+        func("MultiEdit", "Apply several exact replacements to one file, in order, atomically.",
+            json!({"file_path": s("Path relative to the workspace"),
+                   "edits": {"type": "array", "items": {"type": "object",
+                        "properties": {"old_string": {"type": "string"}, "new_string": {"type": "string"}},
+                        "required": ["old_string", "new_string"]}}}),
+            &["file_path", "edits"]),
+        func("Glob", "List files matching a glob pattern (e.g. src/**/*.rs).",
+            json!({"pattern": s("Glob pattern relative to the workspace")}), &["pattern"]),
+        func("Grep", "Search file contents with a regular expression.",
+            json!({"pattern": s("Regular expression"), "path": s("Directory or file to search (default: workspace)"),
+                   "glob": s("Only search files matching this glob")}),
+            &["pattern"]),
+        func("LS", "List a directory.", json!({"path": s("Directory (default: workspace root)")}), &[]),
+        func("Bash", "Run a shell command in the workspace (cmd on Windows, sh elsewhere). Returns stdout, stderr and the exit code.",
+            json!({"command": s("The command line to run"), "timeout": n("Seconds before the process tree is killed (default 120, max 600)")}),
+            &["command"]),
+        func("TodoWrite", "Replace the task checklist shown to the user.",
+            json!({"todos": {"type": "array", "items": {"type": "object",
+                "properties": {"content": {"type": "string"},
+                               "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]},
+                               "activeForm": {"type": "string"}},
+                "required": ["content", "status"]}}}),
+            &["todos"]),
+        func("Task", "Delegate a self-contained sub-task to a subagent and wait for its answer. 'explore' is read-only.",
+            json!({"description": s("What the subagent should do"),
+                   "subagent": {"type": "string", "enum": ["general-purpose", "explore"]}}),
+            &["description", "subagent"]),
+        func("WebFetch", "Fetch a public http(s) URL and return its text. Private and local network addresses are refused.",
+            json!({"url": s("Absolute http:// or https:// URL")}), &["url"]),
+        func("NotebookRead", "Read a Jupyter notebook's cells.",
+            json!({"notebook_path": s("Path to the .ipynb file")}), &["notebook_path"]),
+        func("NotebookEdit", "Replace the source of one notebook cell.",
+            json!({"notebook_path": s("Path to the .ipynb file"), "cell_index": n("0-based cell index"),
+                   "new_source": s("New cell source")}),
+            &["notebook_path", "cell_index", "new_source"]),
+    ]
 }
 
 fn contained(workspace: &Path, raw: &str) -> Result<PathBuf, String> {
@@ -512,77 +588,136 @@ fn notebook_edit(input: &Map<String, Value>, ctx: &ToolCtx) -> Result<String, St
     Ok(format!("cell {idx} updated in {}", p.display()))
 }
 
+/// True for addresses WebFetch must never reach: loopback (this machine,
+/// including FORGE's own API), private LAN ranges, link-local (cloud metadata
+/// endpoints), CGNAT, multicast, unspecified and IPv6 unique-local.
+pub fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || o[0] == 0
+                || (o[0] == 100 && (64..=127).contains(&o[1])) // CGNAT 100.64/10
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // benchmarking
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_ip(IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00 // unique-local fc00::/7
+                || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
+        }
+    }
+}
+
+/// WebFetch: public http(s) only. The host is resolved once, every address is
+/// checked, and the request is pinned to the checked address (no DNS-rebinding
+/// window). Redirects are not followed — the target is reported so the model
+/// can fetch it, which runs the same checks again.
 async fn web_fetch(input: &Map<String, Value>) -> Result<String, String> {
-    let url = input.get("url").and_then(|v| v.as_str()).unwrap_or("");
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| {
-            "WebFetch: only http:// URLs are supported by this build (no TLS bundled) — https targets return an explicit error rather than a silent downgrade"
-                .to_string()
-        })?;
-    let (hostport, path) = match rest.find('/') {
-        Some(i) => (rest[..i].to_string(), rest[i..].to_string()),
-        None => (rest.to_string(), "/".to_string()),
-    };
-    let (host, port) = match hostport.rsplit_once(':') {
-        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => (h.to_string(), p.parse::<u16>().unwrap_or(80)),
-        _ => (hostport.clone(), 80u16),
-    };
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut stream = tokio::net::TcpStream::connect((host.as_str(), port))
+    let raw = input.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let url = reqwest::Url::parse(raw).map_err(|e| format!("WebFetch: invalid URL: {e}"))?;
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return Err("WebFetch: only http:// and https:// URLs are allowed".into());
+    }
+    let host = url.host_str().ok_or("WebFetch: URL has no host")?.to_string();
+    let port = url.port_or_known_default().unwrap_or(443);
+    let bare = host.trim_start_matches('[').trim_end_matches(']').to_string();
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((bare.as_str(), port))
         .await
-        .map_err(|e| format!("connect {host}:{port}: {e}"))?;
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {hostport}\r\nUser-Agent: forge-runtime/1\r\nConnection: close\r\nAccept: */*\r\n\r\n");
-    stream
-        .write_all(req.as_bytes())
+        .map_err(|e| format!("WebFetch: cannot resolve {host}: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("WebFetch: {host} resolved to no addresses"));
+    }
+    if let Some(bad) = addrs.iter().find(|a| is_forbidden_ip(a.ip())) {
+        return Err(format!(
+            "WebFetch: refused — {host} resolves to {} (local/private network addresses are blocked)",
+            bad.ip()
+        ));
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve(&bare, addrs[0])
+        .timeout(std::time::Duration::from_secs(20))
+        .user_agent("forge-runtime (WebFetch)")
+        .build()
+        .map_err(|e| format!("WebFetch: client: {e}"))?;
+    let mut resp = client
+        .get(url.clone())
+        .send()
         .await
-        .map_err(|e| format!("write: {e}"))?;
-    let mut buf = Vec::new();
-    tokio::time::timeout(std::time::Duration::from_secs(20), stream.read_to_end(&mut buf))
-        .await
-        .map_err(|_| "WebFetch: timed out after 20s".to_string())?
-        .map_err(|e| format!("read: {e}"))?;
-    if buf.len() > 500_000 {
-        buf.truncate(500_000);
+        .map_err(|e| format!("WebFetch: request failed: {e}"))?;
+    let status = resp.status();
+    if status.is_redirection() {
+        let to = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("?");
+        return Err(format!("WebFetch: HTTP {status} redirect to {to} — fetch that URL if it is the one you want"));
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("WebFetch: read: {e}"))? {
+        buf.extend_from_slice(&chunk);
+        if buf.len() > 1_000_000 {
+            buf.truncate(1_000_000);
+            break;
+        }
     }
     let text = String::from_utf8_lossy(&buf);
-    let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(&text);
-    let plain = strip_tags(body);
+    let plain = strip_tags(&text);
+    if !status.is_success() {
+        return Err(format!("WebFetch: HTTP {status}\n{}", cap(&plain, 2_000)));
+    }
     Ok(cap(&plain, 50_000))
 }
 
+/// HTML → readable text in one linear pass: drops tags, and skips the bodies
+/// of <script>/<style> entirely.
 fn strip_tags(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let mut in_tag = false;
-    let mut skip = 0usize; // inside script/style
-    for c in html.chars() {
-        match c {
-            '<' => {
-                if skip == 0 {
-                    in_tag = true;
-                }
-                out.push(' ');
-            }
-            '>' => {
-                in_tag = false;
-                out.push(' ');
-            }
-            _ => {
-                if !in_tag {
-                    let low = out.to_ascii_lowercase();
-                    if skip == 0 && (low.ends_with("<script") || low.ends_with("<style")) {
-                        skip = 1;
-                    }
-                    if skip > 0 {
-                        if low.ends_with("</script") || low.ends_with("</style") {
-                            skip = 0;
-                        }
-                        continue;
-                    }
-                    out.push(c);
+    let lower = html.to_ascii_lowercase();
+    let bytes = html.as_bytes();
+    let mut out = String::with_capacity(html.len() / 2);
+    let mut i = 0usize;
+    let mut last = 0usize; // start of pending text run
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            out.push_str(&html[last..i]);
+            out.push(' ');
+            let rest = &lower[i..];
+            let skip_to = if rest.starts_with("<script") {
+                rest.find("</script").map(|p| i + p)
+            } else if rest.starts_with("<style") {
+                rest.find("</style").map(|p| i + p)
+            } else {
+                None
+            };
+            let from = skip_to.unwrap_or(i);
+            match lower[from..].find('>') {
+                Some(p) => i = from + p + 1,
+                None => {
+                    i = bytes.len();
                 }
             }
+            last = i;
+        } else {
+            i += 1;
         }
+    }
+    if last < bytes.len() {
+        out.push_str(&html[last..]);
     }
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -598,20 +733,38 @@ pub fn class_of(tool: &str) -> &'static str {
     }
 }
 
-/// Catastrophic blocklist (§6.2 bypassPermissions floor). Never bypassed.
+/// Last-resort blocklist for `bypassPermissions` mode: refuses a few command
+/// shapes that wipe a disk or a home directory. This is NOT a sandbox — shell
+/// syntax is far too flexible to filter reliably. Real protection is the
+/// permission prompt; only use bypass mode in a throwaway workspace.
 pub fn catastrophic(command: &str) -> bool {
-    let c = command.to_lowercase();
-    let patterns = [
-        "rm -rf /",
-        "rm -fr /",
-        "mkfs",
-        "del /f /s /q c:\\",
-        "format c:",
-        "format c",
-        ":(){",
-        "fork bomb",
-    ];
-    patterns.iter().any(|p| c.contains(p))
+    use std::sync::OnceLock;
+    static PATTERNS: OnceLock<Vec<regex::Regex>> = OnceLock::new();
+    let pats = PATTERNS.get_or_init(|| {
+        [
+            // rm with recursive+force flags aimed at /, ~, $HOME, /* or a drive root
+            r#"\brm\s+(-[a-z]*\s+)*-[a-z]*[rR][a-z]*\s+(-[a-z]*\s+)*(--no-preserve-root\s+)?["']?(/|/\*|~|~/|~/\*|\$home|\$\{home\}|[a-z]:[\\/]?)["']?(\s|$|;|&|\|)"#,
+            r#"\brm\s+(-[a-z]*\s+)*--recursive\b.*\s["']?(/|~|\$home)["']?(\s|$)"#,
+            // Windows: rd/rmdir /s or del /s on a drive root or the profile
+            r#"\b(rd|rmdir)\s+(/[sq]\s+)*/s\b.*\s["']?([a-z]:[\\/]?|%userprofile%|%systemdrive%)["']?(\s|$)"#,
+            r#"\bdel\s+.*/s\b.*\s["']?([a-z]:[\\/]?\*?|%userprofile%[\\/]?\*?)["']?(\s|$)"#,
+            // PowerShell Remove-Item -Recurse on a drive root or home
+            r#"\b(remove-item|ri|rm|del|rmdir)\b.*-r(ecurse)?\b.*\s["']?([a-z]:[\\/]?\*?|~|\$home|\$env:userprofile)["']?(\s|$)"#,
+            // filesystem / disk destroyers
+            r#"\bmkfs(\.[a-z0-9]+)?\b"#,
+            r#"\bformat(\.com)?\s+[a-z]:"#,
+            r#"\bdiskpart\b"#,
+            r#"\bdd\b.*\bof=/dev/(sd|nvme|hd|disk|mmcblk)"#,
+            r#">\s*/dev/(sd|nvme|hd|mmcblk)[a-z0-9]*\b"#,
+            // fork bomb
+            r#":\(\)\s*\{\s*:\|:&\s*\};\s*:"#,
+        ]
+        .iter()
+        .filter_map(|p| regex::Regex::new(&format!("(?i){p}")).ok())
+        .collect()
+    });
+    let c = command.trim();
+    pats.iter().any(|re| re.is_match(c))
 }
 
 #[cfg(test)]
@@ -636,9 +789,76 @@ mod tests {
 
     #[test]
     fn catastrophic_blocklist() {
-        assert!(catastrophic("rm -rf / --no-preserve-root"));
-        assert!(catastrophic("mkfs.ext4 /dev/sda1"));
-        assert!(!catastrophic("rm -rf ./build"));
+        for bad in [
+            "rm -rf /",
+            "rm -rf / --no-preserve-root",
+            "rm -fr ~",
+            "rm -rf \"$HOME\"",
+            "rm -r -f /",
+            "rm -rf /*",
+            "sudo rm -rf ~/",
+            "mkfs.ext4 /dev/sda1",
+            "rd /s /q C:\\",
+            "rmdir /s C:\\",
+            "del /f /s /q C:\\*",
+            "Remove-Item -Recurse -Force C:\\",
+            "Remove-Item -Recurse -Force ~",
+            "format c:",
+            "dd if=/dev/zero of=/dev/sda bs=1M",
+            ":(){ :|:& };:",
+        ] {
+            assert!(catastrophic(bad), "should block: {bad}");
+        }
+        for ok in [
+            "rm -rf ./build",
+            "rm -rf node_modules",
+            "rm -rf target/debug",
+            "cargo fmt",
+            "git log --format=oneline",
+            "npm run format",
+            "rd /s /q build",
+            "Remove-Item -Recurse dist",
+        ] {
+            assert!(!catastrophic(ok), "should allow: {ok}");
+        }
+    }
+
+    #[test]
+    fn forbidden_ips() {
+        use std::net::IpAddr;
+        for bad in ["127.0.0.1", "10.1.2.3", "192.168.0.10", "172.16.5.5", "169.254.169.254", "0.0.0.0", "100.64.0.1", "::1", "fc00::1", "fe80::1", "::ffff:127.0.0.1"] {
+            assert!(is_forbidden_ip(bad.parse::<IpAddr>().unwrap()), "{bad}");
+        }
+        for ok in ["8.8.8.8", "140.82.112.3", "2606:4700::1111"] {
+            assert!(!is_forbidden_ip(ok.parse::<IpAddr>().unwrap()), "{ok}");
+        }
+    }
+
+    #[test]
+    fn specs_match_schema() {
+        for spec in tool_specs() {
+            let name = spec["function"]["name"].as_str().unwrap();
+            let (required, optional) = schema(name).expect("spec for unknown tool");
+            let props = spec["function"]["parameters"]["properties"].as_object().unwrap();
+            for k in props.keys() {
+                assert!(required.contains(&k.as_str()) || optional.contains(&k.as_str()), "{name}.{k} not in schema");
+            }
+            let req: Vec<&str> = spec["function"]["parameters"]["required"]
+                .as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+            for r in &required {
+                assert!(req.contains(r), "{name}: {r} should be required in spec");
+            }
+        }
+    }
+
+    #[test]
+    fn strip_tags_skips_scripts_and_is_linear() {
+        let html = "<html><script>var x = '<b>';</script><p>Hello <i>world</i></p><style>p{}</style>end";
+        assert_eq!(strip_tags(html), "Hello world end");
+        let big = "<p>x</p>".repeat(100_000);
+        let t = std::time::Instant::now();
+        let _ = strip_tags(&big);
+        assert!(t.elapsed().as_secs() < 2);
     }
 
     #[test]

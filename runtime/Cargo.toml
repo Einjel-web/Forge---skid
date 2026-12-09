@@ -3,7 +3,7 @@ name = "forge-runtime"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "FORGE runtime — engine, tools, sandbox, sessions, doctor (§3)"
+description = "FORGE runtime — engine, model providers, tools, sandbox, sessions, doctor"
 
 # lib + two bins: `forge-runtime` (the server) and `forge` (thin client, §3/cli).
 [lib]
@@ -29,6 +29,8 @@ globset = "0.4"
 regex = "1"
 futures = "0.3"
 futures-util = "0.3"
+# Official provider APIs over HTTPS (Gemini, OpenRouter) + WebFetch.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
 # Unix-only: process-group kill for the Bash tool tree (§6.5).
 [target.'cfg(unix)'.dependencies]

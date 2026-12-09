@@ -1,6 +1,5 @@
 //! FORGE desktop shell (§7): frameless window, window controls via Tauri
-//! commands, spawns `forge-runtime` (which manages the bridge child and
-//! serves the UI).
+//! commands, spawns `forge-runtime` (which runs the agent and serves the UI).
 //!
 //! Startup contract (user-facing reliability):
 //! - NO console windows ever (CREATE_NO_WINDOW) — output goes to a log file.
@@ -239,7 +238,7 @@ fn spawn_runtime(app: &tauri::AppHandle, state: &RuntimeState) -> Result<(), Str
 
     // Packaged UI: layout-proof BFS (ui/ or ui-dist/ containing index.html)
     // from the resource dir and from this exe's folder. Never override an
-    // explicit FORGE_UI_DIR (first-run calibration / tests rely on it).
+    // explicit FORGE_UI_DIR (tests rely on it).
     if std::env::var_os("FORGE_UI_DIR").is_none() {
         let mut found_ui: Option<PathBuf> = None;
         'search: for root in layout_roots(&res) {
@@ -548,8 +547,7 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {
-                // Take the whole chain down with the window: runtime kills its
-                // bridge child on shutdown; Chrome follows the bridge.
+                // Take the runtime down with the window.
                 let handle = window.app_handle().clone();
                 let state = handle.state::<RuntimeState>();
                 let child = state.child.lock().ok().and_then(|mut slot| slot.take());

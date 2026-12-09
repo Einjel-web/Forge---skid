@@ -35,7 +35,6 @@ function RuntimeChip() {
 export default function TitleBar() {
   const health = useApp((s) => s.health);
   const setModal = useApp((s) => s.setModal);
-  const bridge = health?.bridge;
 
   const ctrl = (cmd: string) => () => void shell.invoke(cmd);
 
@@ -43,30 +42,25 @@ export default function TitleBar() {
     <div className="flex h-9 shrink-0 items-center justify-between border-b border-zinc-800/80 bg-zinc-950/90 pl-3 select-none">
       <div className="flex items-center gap-3 text-[11px] text-zinc-500">
         <span className="font-semibold tracking-wide text-zinc-300">FORGE</span>
-        <span className="hidden sm:inline">plans in your LMArena account · acts on this machine</span>
-        {health?.planner?.startsWith('local') && (
-          <span
-            className="rounded px-1.5 py-0.5 bg-amber-500/10 text-amber-400"
-            title="LMArena bridge unavailable — a local AI planner is serving turns"
-          >
-            local AI
-          </span>
-        )}
+        <span className="hidden sm:inline">coding agent · acts on this machine</span>
         <RuntimeChip />
-        {bridge && (
-          <span
-            className={`rounded px-1.5 py-0.5 ${
-              bridge.red
-                ? 'bg-red-500/15 text-red-400'
-                : bridge.healthy
-                  ? 'bg-emerald-500/10 text-emerald-400'
-                  : 'bg-amber-500/10 text-amber-400'
-            }`}
-            title={bridge.reason}
-          >
-            bridge {bridge.red ? 'red' : bridge.healthy ? 'ok' : 'starting'}
-          </span>
-        )}
+        {health &&
+          (health.providers.length === 0 ? (
+            <button
+              className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-400 hover:bg-amber-500/25"
+              onClick={() => setModal('settings', true)}
+              title="No model provider is configured — click to add one"
+            >
+              set up a model
+            </button>
+          ) : (
+            <span
+              className="rounded bg-emerald-500/10 px-1.5 py-0.5 text-emerald-400"
+              title={`Fallback order: ${health.providers.join(' → ')}`}
+            >
+              {health.last_provider || health.providers.join(' → ')}
+            </span>
+          ))}
       </div>
 
       <div className="flex h-full items-stretch">

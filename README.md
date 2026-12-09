@@ -1,161 +1,117 @@
 # FORGE
 
-**LMArena decides, FORGE writes.**
+**A free, local-first coding agent that runs on your own computer.**
 
-FORGE turns *"fix this bug"* into *"bug is fixed and tests pass"* by operating your actual
-filesystem and shell, with the model as a planner reached exclusively through a local
-Playwright bridge into lmarena.ai.
+You give FORGE a task like *"fix this failing test"*. It reads your code, edits files and
+runs commands in your workspace, and keeps going until the task is done. Every edit and
+command is shown to you, can be paused, and (by default) needs your approval.
 
----
+The model behind it is your choice, reached only through **official APIs**:
 
-## Read this first — risk disclosure
+| Provider | Cost | Privacy | Get started |
+|---|---|---|---|
+| **Google Gemini** (default) | Free tier with a Google account | Free-tier prompts may be used by Google to improve its products | Key from [AI Studio](https://aistudio.google.com/apikey) |
+| **OpenRouter** | Models ending in `:free` cost nothing (small daily limits) | Depends on the model's host | Key from [openrouter.ai/keys](https://openrouter.ai/keys) |
+| **Ollama** (local) | Free, unlimited | Nothing leaves your computer | Install [Ollama](https://ollama.com), then `ollama pull qwen2.5-coder` |
+| **Custom** | Whatever you choose | Whatever you choose | Any OpenAI-compatible URL (LM Studio, a paid API, …) |
 
-This text is also a blocking first-run screen in the UI (§7.4). Read it once here:
-
-- **LMArena is a third-party service.** FORGE drives it through a local browser bridge
-  that you run on your machine. Automating it may violate LMArena's terms of service and
-  can get your account terminated. You accept that risk; FORGE discloses it rather than
-  engineering around it.
-- **Files shown to the model leave your machine.** Everything you open in a workspace is
-  sent as text to LMArena. Do not open material you are not willing to send.
-- **FORGE does not evade detection.** There is no stealth plugin, no webdriver flag
-  override, no fingerprint mutation, and no CAPTCHA solving anywhere in this codebase.
-  The CI grep (`ci/grep-forbidden.mjs`) enforces that on every build.
-- **Outside our control:** LMArena UI changes, LMArena outages, and account risk. When
-  they happen FORGE *pauses* with an observable reason and a resume path — it never
-  corrupts state, never silently falls back, and there is no second provider.
-
-The design rule behind everything here: **nothing is silent, nothing is lost, nothing
-requires a reinstall.** Every failure produces an observable state and a recovery path.
+Providers form a fallback chain: if the first one is rate-limited or down, FORGE tries the
+next one and **tells you** which model answered. Nothing switches silently.
 
 ---
 
-## Status
+## Read this first
 
-**v1.0.6 — the full desktop app; QA-correct bridge health end to end**
-(the runtime's HTTP client now decodes chunked responses — the exact defect
-that made a healthy bridge look dead — plus streaming SSE decoding, tests
-that lock both, red-state self-heal, and a release gate that requires the
-runtime's own Rust client to see the installed bridge healthy).
+- **Your code goes to the provider you choose.** Every file the agent reads is sent to that
+  provider as part of the conversation. Use Ollama if code must not leave your machine, and
+  check your provider's data policy (free tiers often allow training on your prompts).
+- **The agent runs real commands.** Keep the default permission mode, which asks before every
+  edit and command. `bypassPermissions` mode runs everything without asking — only use it in
+  a throwaway workspace. Its command blocklist is a seatbelt, **not a sandbox**.
+- **API keys stay on your computer.** They are stored in `~/.forge/providers.json` (or read
+  from `GEMINI_API_KEY` / `OPENROUTER_API_KEY`), never shown back in the UI, and sent only
+  to their own provider.
 
-| Milestone | State |
-|---|---|
-| M0 — browser, selectors, verify, fingerprint baseline | built — gate is `npm run verify` (runs on your machine) |
-| M1 — chat driver, server, SSE endpoints | built — `forge-bridge serve` |
-| M2 — prompt protocol, reply grammar, repair budget | built — parser owns prompt+parse together |
-| M3/M4 — engine, 14 tools, permissions, sessions, doctor | built — `runtime/` crate, cargo tests green |
-| M5 — Agent Mode | honest gate: refuses with the exact error until probed |
-| M6 — React UI + Tauri shell | built — one bundle for Tauri and browser |
-| M7 — hardening | CI: forbidden-strings grep, selftests, bundle budget, cargo check/test on Linux + Windows |
+## Install
 
-`BENCHMARK.md` is written by the verify gate with measured values only — it does not
-exist until the first green run on your machine.
+Download `FORGE-Setup-vX.Y.Z.exe` from the
+[releases page](https://github.com/Einjel-web/Forge---skid/releases) and run it.
 
-## Releases — one installer, everything inside (v1.0.1+)
+First run: **Settings → Model providers** → paste a Gemini key (or start Ollama) → **Save** →
+**Test** → start a task.
 
-Every `v*` tag builds the **whole app** on CI (gates → bridge SEA → runtime
-release build → Tauri NSIS → smoke of `/health` + `/ui` + doctor → package):
+## How it works
 
-- **Download:** https://github.com/Einjel-web/Forge---skid/releases/tag/v1.0.6
-- `FORGE-Setup-v1.0.6.exe` — **the only thing to download**: runtime, bridge,
-  and UI are all inside; it installs one app (no extra exes to figure out)
-- `SHA256SUMS.txt` — verify what you downloaded
-
-Launch behavior: the runtime binds its port first; the bridge's chunked
-responses are decoded correctly by the runtime's own client (verified by a
-release gate against the installed files); the engine waits up to 60s for
-the bridge and pauses with the guardian's reason **plus the `bridge.log`
-tail** if it never comes up; bridge-down pauses **auto-resume** when the
-bridge is healthy again; red bridge state self-heals with periodic probe
-respawns. Diagnostics are on-screen — a black, silent, or unexplained
-window is not possible.
-
-First run of the app: log into LMArena in the Chrome window FORGE opens →
-Settings → **Calibrate selectors** → New task. `forge doctor` (or Settings →
-Run doctor) reports every subsystem. The build is reproducible from the tag —
-workflow is `.github/workflows/release.yml`.
-
-## Quickstart (M0, from source)
-
-Prerequisites:
-
-- Node 20+ and **Google Chrome** installed (the bridge drives your real Chrome, `channel:'chrome'`)
-- **pnpm** (`npm install -g pnpm`, or `corepack enable`)
-- an LMArena account you can log into in the Chrome window FORGE opens
-
-```bash
-pnpm install               # workspace install (arena-bridge)
-npm run verify             # M0 gate — opens Chrome against lmarena.ai
-npm run inspect            # helper: dump candidate selectors from the live DOM
-npm run inspect -- --fill  # apply high-confidence suggestions into src/selectors.ts
-npm test                   # pure-logic self-tests (no browser needed)
-npm run lint:forbidden     # §11 CI grep
-npm run ci                 # forbidden strings + typecheck + tests + bundle gate
+```
+┌──────────── FORGE desktop app (Tauri) ────────────┐
+│  React UI ── http://127.0.0.1:20141 ── runtime    │
+└───────────────────────────────────────┬───────────┘
+                                        │
+             forge-runtime (Rust): turn loop · permission gate · tools
+             · sandboxed file writes with checkpoints · session log
+                                        │ HTTPS (official APIs only)
+                    Gemini → OpenRouter → Ollama → custom
 ```
 
-### The M0 loop
+1. The runtime sends the conversation and the tool list to the model.
+2. The model answers with tool calls (native function calling; a text fallback is used for
+   small local models that do not support it).
+3. Each call goes through the permission gate, then runs: `Read`, `Write`, `Edit`,
+   `MultiEdit`, `Glob`, `Grep`, `LS`, `Bash`, `TodoWrite`, `Task` (subagents), `WebFetch`,
+   `NotebookRead`, `NotebookEdit`.
+4. Results go back to the model; a reply with no tool call is the final answer.
 
-`src/selectors.ts` ships with `TODO(M0):…` placeholders. The gate is red until every
-field is filled from the live DOM:
+### Safety model
 
-1. `npm run verify` — launches Chrome with your real profile, proves login survives a
-   fresh open, then reports which selectors are still placeholders (with suggestions).
-2. `npm run inspect` — prints a candidate table per field, matched against the real page.
-3. `npm run inspect -- --fill` — writes the high-confidence, exactly-one matches into
-   `src/selectors.ts`. Fields with no match on the page are recorded as `null`
-   (*verified absent* — an answer, not an omission).
-4. Re-run `npm run verify` until green. Green writes `BENCHMARK.md` (Agent Mode yes/no,
-   input limit, parse-relevant facts) and the fingerprint baseline.
+| Layer | What it does |
+|---|---|
+| Permission modes | `default` asks for every edit and command · `acceptEdits` auto-allows edits · `plan` is read-only · `bypassPermissions` allows all |
+| "Always allow" | For `Bash`, remembers **only that exact command**, never all commands |
+| File sandbox | File tools are confined to the workspace (symlink- and `..`-safe). `Bash` is **not** confined — that is why it asks first |
+| Checkpoints | Every write is verified and checkpointed; restore from the UI |
+| WebFetch | Public http(s) only; localhost, LAN and cloud-metadata addresses are refused; redirects are not followed blindly |
+| Local API | Listens on `127.0.0.1` only, rejects foreign `Host` headers (DNS rebinding) and cross-site requests |
 
-Notes:
+## Build from source
 
-- The Chrome window FORGE opens uses your **real Chrome profile** so the LMArena session
-  survives restarts. Close your own Chrome before running verify — a profile cannot be
-  open in two browsers at once. If you prefer a dedicated profile, set
-  `FORGE_BRIDGE_PROFILE=/path/to/dir` (you will log in once there; persistence is then
-  proven against that directory).
-- If Chrome is not installed, or the profile is locked, verify fails with the exact
-  reason and the recovery step — never a stack trace into the void.
-- M0 sends **zero** messages to LMArena. Nothing is typed-and-sent; the input-limit
-  measurement is client-side only.
+Prerequisites: Rust (stable), Node 20+, pnpm 10.
+
+```bash
+pnpm install
+pnpm -C ui run build                              # UI bundle
+cargo test --manifest-path runtime/Cargo.toml     # runtime tests
+cargo run --manifest-path runtime/Cargo.toml --bin forge-runtime
+# then open http://127.0.0.1:20141/ui/
+```
+
+Command-line client (talks to a running runtime):
+
+```bash
+forge -p "add a unit test for parse_args"   # run a task
+forge --continue                            # resume the last session
+forge doctor                                # check workspace, providers, disk
+```
+
+Environment variables: `FORGE_WORKSPACE`, `FORGE_DATA_DIR`, `FORGE_PORT`,
+`GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `FORGE_LLM_BASE_URL` / `FORGE_LLM_API_KEY` /
+`FORGE_LLM_MODEL` (custom provider).
 
 ## Repository layout
 
 ```
-forge/
-├─ README.md               this file — risk disclosure first (§12.12)
-├─ pnpm-workspace.yaml
-├─ ci/
-│  ├─ grep-forbidden.mjs   §11 — build fails on any hit
-│  └─ bundle-size.mjs      §8 — initial JS ≤ 250 KB gzip
-├─ arena-bridge/           Node · hono · playwright · zod (3 deps, no more)
-│  ├─ src/browser.ts       persistent Chrome, forceChatMode, probes
-│  ├─ src/selectors.ts     SEL.* + candidate table (M0 fills from live DOM)
-│  ├─ src/fingerprint.ts   structural DOM hash, drift diff
-│  ├─ src/diagnostics.ts   .diagnostics/<ts>/ dumps on any selector failure
-│  └─ scripts/verify.ts    M0 gate · scripts/inspect.ts fill helper
-├─ runtime/                Rust (axum) — joins at M3
-├─ ui/                     React 19 bundle — joins at M6
-├─ src-tauri/              Tauri 2 shell — joins at M6
-└─ cli/                    forge CLI — joins at M4
+runtime/      Rust: HTTP API, engine (turn loop, providers, permissions), tools, CLI
+ui/           React 19 UI (served by the runtime at /ui)
+src-tauri/    Tauri 2 desktop shell
+ci/           forbidden-strings + committed-key check, bundle-size budget
 ```
 
-## Constraints enforced on every build
+## History
 
-- **No currency, no prices, no rates, anywhere.** `/cost` (later milestone) reports token
-  counts and throttle headroom only.
-- **§11 forbidden strings** — model names of things that do not exist, currency markers,
-  provider API hosts and keys, automation-evasion markers. Any hit fails the build.
-- **No silent fallback.** The only provider is `arena` via the bridge.
-- **Transactional writes** (M3+): a write is intended-content-verified or pre-call-exact.
-  No third state.
-- **Budgets are merge gates** (§8): 250 KB gz initial JS, frame budgets, ≤3 visible
-  blurs, memory ceilings. A feature that breaks a budget is cut — not the budget.
+Versions up to 1.0.6 drove a public model-comparison website through browser automation.
+That approach broke the site's terms, risked account bans, sent code to a service that may
+publish conversations, and broke whenever the site changed. From 2.0 FORGE uses official
+APIs only, and CI rejects browser-automation code.
 
-## Standard maintenance
+## License
 
-When LMArena ships a UI change (expect every few weeks), a selector will stop matching.
-FORGE reacts with a dump, not a mystery: `.diagnostics/<timestamp>/` gets a screenshot,
-the HTML snapshot, the selector that failed, and the fingerprint diff. Recovery is
-read the dump → fix `src/selectors.ts` → `npm run verify` → refresh the baseline.
-That is routine maintenance, recorded here so it is never a surprise.
+MIT

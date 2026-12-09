@@ -1,7 +1,7 @@
 name: ci
 
-# Every push: gates (forbidden strings, TS typecheck, selftests, UI build +
-# bundle budget) and Rust compilation. This is also the compile oracle for the
+# Every push: gates (forbidden strings, UI typecheck + build + bundle budget)
+# and Rust compilation + tests. This is also the compile oracle for the
 # runtime and Tauri crates. On cargo failure the log tail is emitted as a
 # multi-line annotation so the next fix does not need log access.
 
@@ -23,14 +23,11 @@ jobs:
         run: npm install -g pnpm@10
       - name: Install dependencies
         run: pnpm install
-      - name: Forbidden strings (§11)
+      - name: Forbidden strings
         run: node ci/grep-forbidden.mjs
-      - name: Bridge typecheck + selftests
+      - name: UI typecheck + build + bundle budget
         run: |
-          pnpm -C arena-bridge run typecheck
-          pnpm -C arena-bridge run test
-      - name: UI build + bundle budget (§8)
-        run: |
+          pnpm -C ui exec tsc --noEmit
           pnpm -C ui run build
           node ci/bundle-size.mjs
 
@@ -84,12 +81,12 @@ jobs:
             ~/.cargo/git
             target
           key: rust-windows-${{ hashFiles('**/Cargo.lock') }}
-      - name: cargo check (runtime on Windows)
+      - name: cargo test (runtime on Windows)
         working-directory: runtime
         shell: bash
         run: |
           set -o pipefail
-          if ! cargo check --all-targets 2>&1 | tee "$RUNNER_TEMP/checkw1.log"; then
+          if ! cargo test 2>&1 | tee "$RUNNER_TEMP/checkw1.log"; then
             set +e
             LOG_PATH="$RUNNER_TEMP/checkw1.log" ANN_TITLE='cargo check (runtime win)' bash "$GITHUB_WORKSPACE/ci/annotate.sh" || true
             exit 1

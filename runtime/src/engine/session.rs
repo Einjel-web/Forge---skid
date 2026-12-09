@@ -21,6 +21,19 @@ pub struct Msg {
     pub tool: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub call_id: Option<String>,
+    /// Native tool calls the model made in this assistant turn (OpenAI
+    /// `tool_calls` shape). Absent on user/tool messages and on sessions
+    /// written before native tool calling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCallRec>>,
+}
+
+/// One tool call as the model issued it: `arguments` is the JSON object.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ToolCallRec {
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
 }
 
 impl Msg {
@@ -30,6 +43,7 @@ impl Msg {
             content: content.into(),
             tool: None,
             call_id: None,
+            tool_calls: None,
         }
     }
     pub fn assistant(content: impl Into<String>) -> Self {
@@ -38,6 +52,16 @@ impl Msg {
             content: content.into(),
             tool: None,
             call_id: None,
+            tool_calls: None,
+        }
+    }
+    pub fn assistant_calls(content: impl Into<String>, calls: Vec<ToolCallRec>) -> Self {
+        Self {
+            role: "assistant".into(),
+            content: content.into(),
+            tool: None,
+            call_id: None,
+            tool_calls: if calls.is_empty() { None } else { Some(calls) },
         }
     }
     pub fn tool(call_id: impl Into<String>, tool: impl Into<String>, content: impl Into<String>) -> Self {
@@ -46,6 +70,7 @@ impl Msg {
             content: content.into(),
             tool: Some(tool.into()),
             call_id: Some(call_id.into()),
+            tool_calls: None,
         }
     }
 }

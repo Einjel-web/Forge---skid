@@ -56,6 +56,8 @@ function Bubble({ item }: { item: Item }) {
       </div>
     );
   }
+  // Assistant turns that only call tools carry no text: the tool rows show them.
+  if (!msg.content.trim()) return null;
   return (
     <div className="px-4 py-2">
       <div className="text-[10px] uppercase tracking-wide text-zinc-600">assistant</div>

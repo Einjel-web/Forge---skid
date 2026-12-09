@@ -6,7 +6,7 @@ import {
   CommandGroup as CmdkGroup,
   CommandItem as CmdkItem,
 } from 'cmdk';
-import { api, shell, type DoctorCheck, type RuntimeStatus } from '../lib/api';
+import { api, shell, type DoctorCheck, type Provider, type RuntimeStatus } from '../lib/api';
 import { useApp } from '../lib/store';
 
 /* ------------------------------------------------------------------ overlay */
@@ -62,7 +62,11 @@ export function PermissionModal() {
       </pre>
       <div className="flex justify-end gap-2 border-t border-zinc-800 px-4 py-3">
         {btn('deny', 'Deny', 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700')}
-        {btn('always', `Always allow ${pending.tool}`, 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700')}
+        {btn(
+          'always',
+          pending.tool === 'Bash' ? 'Always allow this exact command' : `Always allow ${pending.tool}`,
+          'bg-zinc-800 text-zinc-300 hover:bg-zinc-700',
+        )}
         {btn('allow-once', 'Allow once', 'bg-sky-500 text-white hover:bg-sky-400')}
       </div>
     </div>
@@ -132,7 +136,6 @@ export function NewTaskDialog({ open, onClose }: { open: boolean; onClose: () =>
 export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const health = useApp((s) => s.health);
   const toastMsg = useApp((s) => s.toastMsg);
-  const [calibrating, setCalibrating] = useState(false);
   const [doctor, setDoctor] = useState<DoctorCheck[] | null>(null);
   const [rt, setRt] = useState<RuntimeStatus | null>(null);
   useEffect(() => {
@@ -144,17 +147,6 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
     return () => { alive = false; clearInterval(id); };
   }, [open]);
   if (!open) return null;
-  const calibrate = async () => {
-    setCalibrating(true);
-    try {
-      const r = await api.calibrate();
-      toastMsg(`calibrated: ${r.applied.length} selector(s) updated`);
-    } catch (e) {
-      toastMsg(`calibrate failed: ${e instanceof Error ? e.message : String(e)}`);
-    } finally {
-      setCalibrating(false);
-    }
-  };
   const runDoctor = async () => {
     try {
       const r = await api.doctor();
@@ -174,10 +166,8 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
           </dd>
         </div>
         <div className="flex justify-between gap-4">
-          <dt className="text-zinc-500">bridge</dt>
-          <dd className="font-mono text-zinc-300">
-            {health ? `${health.bridge.url} · ${health.bridge.reason}` : '—'}
-          </dd>
+          <dt className="text-zinc-500">last model</dt>
+          <dd className="font-mono text-zinc-300">{health?.last_provider || '—'}</dd>
         </div>
         <div className="flex justify-between gap-4">
           <dt className="text-zinc-500">workspace</dt>
@@ -221,15 +211,8 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
           </div>
         )}
       </dl>
+      <ProviderSettings />
       <div className="mt-4 flex flex-wrap gap-2">
-        <button
-          onClick={() => void calibrate()}
-          disabled={calibrating}
-          className="rounded-lg bg-amber-500/90 px-3 py-1.5 text-sm font-medium text-zinc-950 hover:bg-amber-400 disabled:opacity-40"
-          title="Reads the live LMArena DOM and saves selectors — sends no messages (§5.2)"
-        >
-          {calibrating ? 'Calibrating…' : 'Calibrate selectors'}
-        </button>
         <button
           onClick={() => void runDoctor()}
           className="rounded-lg bg-zinc-800 px-3 py-1.5 text-sm text-zinc-200 hover:bg-zinc-700"
@@ -269,6 +252,181 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
   );
 }
 
+/* -------------------------------------------------------- model providers */
+
+const PROVIDER_INFO: Record<Provider['id'], { name: string; hint: string; keyUrl?: string }> = {
+  gemini: {
+    name: 'Google Gemini',
+    hint: 'Free tier with a Google account. Free-tier prompts may be used by Google to improve its products.',
+    keyUrl: 'https://aistudio.google.com/apikey',
+  },
+  openrouter: {
+    name: 'OpenRouter',
+    hint: 'One key for many models; models ending in :free cost nothing but have small daily limits.',
+    keyUrl: 'https://openrouter.ai/keys',
+  },
+  ollama: {
+    name: 'Ollama (local)',
+    hint: 'Runs on this computer, fully offline and private. Install Ollama and pull a model first.',
+  },
+  custom: {
+    name: 'Custom (OpenAI-compatible)',
+    hint: 'Any OpenAI-compatible endpoint, e.g. LM Studio (http://127.0.0.1:1234/v1) or a paid provider.',
+  },
+};
+
+function ProviderSettings() {
+  const toastMsg = useApp((s) => s.toastMsg);
+  const refresh = useApp((s) => s.load);
+  const [list, setList] = useState<Provider[] | null>(null);
+  const [keys, setKeys] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    api
+      .providers()
+      .then((r) => setList(r.providers))
+      .catch((e) => setErr(e instanceof Error ? e.message : String(e)));
+  }, []);
+
+  if (err) return <p className="mt-4 text-xs text-red-400">providers: {err}</p>;
+  if (!list) return <p className="mt-4 text-xs text-zinc-500">loading providers…</p>;
+
+  const patch = (i: number, p: Partial<Provider>) =>
+    setList(list.map((x, j) => (j === i ? { ...x, ...p } : x)));
+  const move = (i: number, d: -1 | 1) => {
+    const j = i + d;
+    if (j < 0 || j >= list.length) return;
+    const next = [...list];
+    [next[i], next[j]] = [next[j], next[i]];
+    setList(next);
+  };
+
+  const save = async () => {
+    setBusy(true);
+    try {
+      const r = await api.saveProviders(
+        list.map((p) => ({
+          id: p.id,
+          enabled: p.enabled,
+          base_url: p.base_url,
+          model: p.model,
+          text_tools: p.text_tools,
+          ...(keys[p.id] !== undefined ? { api_key: keys[p.id] } : {}),
+        })),
+      );
+      setList(r.providers);
+      setKeys({});
+      toastMsg('model providers saved');
+      void refresh();
+    } catch (e) {
+      toastMsg(`save failed: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const test = async (id: string) => {
+    try {
+      const r = await api.testProvider(id);
+      toastMsg(r.ok ? `${id}: OK · model ${r.model}` : `${id}: ${r.error ?? 'no usable model'}`);
+    } catch (e) {
+      toastMsg(`${id}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  return (
+    <div className="mt-4">
+      <h3 className="mb-1 text-xs font-semibold text-zinc-300">Model providers</h3>
+      <p className="mb-2 text-[11px] text-zinc-500">
+        Tried top to bottom; if one is rate-limited or down the next is used (shown in the title bar).
+        Keys are stored only on this computer and sent only to their own provider. Save, then Test.
+      </p>
+      <ul className="space-y-2">
+        {list.map((p, i) => {
+          const info = PROVIDER_INFO[p.id];
+          return (
+            <li key={p.id} className="rounded-lg border border-zinc-800 bg-zinc-900/50 p-2 text-xs">
+              <div className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={p.enabled}
+                  onChange={(e) => patch(i, { enabled: e.target.checked })}
+                  aria-label={`enable ${info.name}`}
+                />
+                <span className="font-medium text-zinc-200">{info.name}</span>
+                <span className={p.usable ? 'text-emerald-400' : 'text-zinc-600'}>
+                  {p.usable ? 'ready' : p.needs_key && !p.key_set ? 'needs key' : 'off'}
+                </span>
+                <span className="flex-1" />
+                <button className="px-1 text-zinc-500 hover:text-zinc-200" onClick={() => move(i, -1)} aria-label="move up">
+                  ↑
+                </button>
+                <button className="px-1 text-zinc-500 hover:text-zinc-200" onClick={() => move(i, 1)} aria-label="move down">
+                  ↓
+                </button>
+                <button className="rounded bg-zinc-800 px-2 py-0.5 text-zinc-300 hover:bg-zinc-700" onClick={() => void test(p.id)}>
+                  Test
+                </button>
+              </div>
+              <p className="mt-1 text-[11px] text-zinc-500">
+                {info.hint}{' '}
+                {info.keyUrl && (
+                  <a href={info.keyUrl} target="_blank" rel="noreferrer" className="text-sky-400 hover:underline">
+                    Get a key
+                  </a>
+                )}
+              </p>
+              <div className="mt-2 grid grid-cols-[90px_1fr] items-center gap-x-2 gap-y-1">
+                {(p.needs_key || p.id === 'custom') && (
+                  <>
+                    <label className="text-zinc-500">API key</label>
+                    <input
+                      type="password"
+                      autoComplete="off"
+                      placeholder={p.key_set ? `saved (${p.key_hint}) — type to replace` : 'paste your key'}
+                      value={keys[p.id] ?? ''}
+                      onChange={(e) => setKeys({ ...keys, [p.id]: e.target.value })}
+                      className="rounded bg-zinc-950 px-2 py-1 font-mono text-zinc-200 outline-none ring-1 ring-zinc-800 focus:ring-zinc-600"
+                    />
+                  </>
+                )}
+                {(p.id === 'ollama' || p.id === 'custom') && (
+                  <>
+                    <label className="text-zinc-500">Base URL</label>
+                    <input
+                      value={p.base_url}
+                      onChange={(e) => patch(i, { base_url: e.target.value })}
+                      className="rounded bg-zinc-950 px-2 py-1 font-mono text-zinc-200 outline-none ring-1 ring-zinc-800 focus:ring-zinc-600"
+                    />
+                  </>
+                )}
+                <label className="text-zinc-500">Model</label>
+                <input
+                  value={p.model}
+                  placeholder="automatic"
+                  onChange={(e) => patch(i, { model: e.target.value })}
+                  className="rounded bg-zinc-950 px-2 py-1 font-mono text-zinc-200 outline-none ring-1 ring-zinc-800 focus:ring-zinc-600"
+                />
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+      <div className="mt-2 flex justify-end">
+        <button
+          onClick={() => void save()}
+          disabled={busy}
+          className="rounded-lg bg-amber-500/90 px-3 py-1.5 text-sm font-medium text-zinc-950 hover:bg-amber-400 disabled:opacity-40"
+        >
+          {busy ? 'Saving…' : 'Save providers'}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 /* ------------------------------------------------------------ diagnostics */
 
 export function DiagnosticsDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
@@ -299,8 +457,7 @@ export function DiagnosticsDialog({ open, onClose }: { open: boolean; onClose: (
       {diag && (
         <>
           <div className="mb-3 rounded-lg border border-zinc-800 bg-zinc-900/60 p-2 font-mono text-[11px] text-zinc-400">
-            bridge: {diag.bridge.healthy ? 'healthy' : 'unhealthy'} · restarts {diag.bridge.restarts} ·{' '}
-            {diag.bridge.reason} · uptime {Math.round(diag.uptime_secs / 60)}m
+            last model: {diag.last_provider || '—'} · uptime {Math.round(diag.uptime_secs / 60)}m
           </div>
           <div className="max-h-80 overflow-y-auto">
             {diag.ring.length === 0 && <p className="text-xs text-zinc-600">Ring is empty — nothing has failed yet.</p>}
@@ -406,7 +563,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
                   onSelect={() => run(() => setModal('settings', true))}
                   className="cursor-pointer rounded px-3 py-2 text-sm text-zinc-200 aria-selected:bg-zinc-900"
                 >
-                  Open settings (calibrate, doctor)
+                  Open settings (model providers, doctor)
                 </CmdkItem>
                 <CmdkItem
                   value="diagnostics"

@@ -73,8 +73,9 @@ export default function App() {
               <div className="text-5xl">◈</div>
               <h1 className="text-xl font-semibold tracking-tight text-zinc-100">FORGE</h1>
               <p className="max-w-md text-sm text-zinc-500">
-                LMArena decides, FORGE writes. Your planner runs in your own account; every edit,
-                command and approval happens here, on this machine — visible, pausable, logged.
+                A coding agent on your own computer. The model runs through an official API (Gemini,
+                OpenRouter) or locally with Ollama; every edit, command and approval happens here —
+                visible, pausable, logged.
               </p>
               <button
                 onClick={() => setNewOpen(true)}

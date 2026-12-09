@@ -1,9 +1,9 @@
-//! Engine (§6): turn loop, session log, permissions, provider.
+//! Engine: turn loop, session log, permissions, model providers.
 
-pub mod local;
+pub mod llm;
 pub mod permissions;
-pub mod provider;
 pub mod session;
+pub mod textproto;
 
 #[path = "loop.rs"]
 pub mod turn;

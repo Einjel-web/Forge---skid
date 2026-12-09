@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// §11 forbidden-strings gate — the build fails on any hit.
+// Forbidden-strings gate — the build fails on any hit.
 // The enforcement list lives in this file; this file is the only path excluded
 // from its own scan (it must contain the strings it forbids).
 
@@ -10,42 +10,23 @@ import { fileURLToPath } from 'node:url';
 const ROOT = join(fileURLToPath(new URL('.', import.meta.url)), '..');
 const SELF = relative(ROOT, fileURLToPath(import.meta.url));
 
-// §11 literal list. Matching is case-insensitive.
+// Literal list (case-insensitive). FORGE must never contain browser-automation
+// evasion code or a scraping path into a chat website: models are reached only
+// through official APIs. Secrets must never be committed.
 const FORBIDDEN = [
-  'claude-5',
-  'opus-5',
-  'sonnet-5',
-  'haiku-5',
-  'fable',
-  'gpt-6',
-  'gpt-7',
-  'gemini-4',
-  'gemini-5',
-  'deepseek-v4',
-  'deepseek-v5',
-  'qwen4',
-  'qwen5',
-  'grok-4.5',
-  'grok-5',
-  'per million tokens',
-  '$/Mtok',
-  'cost_usd',
-  'spend_usd',
-  'budget_usd',
-  'cost tag',
-  'metered path',
-  'free forever',
-  'listed at $0',
-  'api.anthropic.com',
-  'api.openai.com',
-  'ANTHROPIC_API_KEY',
+  'playwright',
+  'puppeteer',
+  'lmarena.ai',
   'AutomationControlled',
   'playwright-stealth',
+  'puppeteer-extra',
   'navigator.webdriver',
+  'undetected-chromedriver',
+  'captcha solver',
 ];
 
-// §0.3 — any "$" followed by a number, in any denomination.
-const CURRENCY = /\$\s*\d/;
+// Committed API keys (Google "AIza…", OpenRouter "sk-or-…", generic "sk-…").
+const SECRET = /\b(AIza[0-9A-Za-z_-]{30,}|sk-or-v1-[0-9a-f]{20,}|sk-[A-Za-z0-9]{32,})\b/;
 
 const EXCLUDE_DIRS = new Set([
   '.git',
@@ -60,6 +41,7 @@ const EXCLUDE_DIRS = new Set([
   '.turbo',
   '.next',
   '.pnpm-store',
+  'target',
 ]);
 
 const SKIP_EXT = new Set([
@@ -92,8 +74,8 @@ function scanFile(absPath) {
         hits.push({ file: rel, line: i + 1, token: f, text: line.trim().slice(0, 160) });
       }
     }
-    if (CURRENCY.test(line)) {
-      hits.push({ file: rel, line: i + 1, token: '$<number>', text: line.trim().slice(0, 160) });
+    if (SECRET.test(line)) {
+      hits.push({ file: rel, line: i + 1, token: 'api-key', text: '(line hidden — looks like a committed API key)' });
     }
   }
 }
@@ -119,7 +101,7 @@ function walk(dir) {
 walk(ROOT);
 
 if (hits.length > 0) {
-  console.error(`FORBIDDEN STRINGS: ${hits.length} hit(s) — build fails (§11)\n`);
+  console.error(`FORBIDDEN STRINGS: ${hits.length} hit(s) — build fails\n`);
   for (const h of hits) {
     console.error(`  ${h.file}:${h.line}  [${h.token}]`);
     console.error(`    ${h.text}`);
@@ -127,4 +109,4 @@ if (hits.length > 0) {
   process.exit(1);
 }
 
-console.log('grep-forbidden: clean — 0 hits across the repository (§11).');
+console.log('grep-forbidden: clean — 0 hits across the repository.');

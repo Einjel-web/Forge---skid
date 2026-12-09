@@ -50,24 +50,38 @@ export type Health = {
   version: string;
   uptime_secs: number;
   sessions: number;
-  /** "bridge" (default) or "local:<base> (model)" when the local AI took over. */
-  planner?: string;
-  bridge: {
-    managed: boolean;
-    url: string;
-    pid: number | null;
-    restarts: number;
-    healthy: boolean;
-    last_ok: number | null;
-    red: boolean;
-    reason: string;
-  };
+  /** Usable providers in fallback order, e.g. ["gemini", "ollama"]. */
+  providers: string[];
+  /** "provider · model" that served the most recent turn. */
+  last_provider: string;
   workspace: string;
+};
+
+export type Provider = {
+  id: 'gemini' | 'openrouter' | 'ollama' | 'custom';
+  enabled: boolean;
+  base_url: string;
+  model: string;
+  text_tools: boolean;
+  needs_key: boolean;
+  key_set: boolean;
+  key_hint: string;
+  usable: boolean;
+};
+
+/** One provider as sent to the runtime; api_key omitted = keep stored key. */
+export type ProviderUpdate = {
+  id: Provider['id'];
+  enabled?: boolean;
+  base_url?: string;
+  model?: string;
+  text_tools?: boolean;
+  api_key?: string;
 };
 
 export type Diagnostics = {
   ring: { ts: number; level: string; source: string; message: string }[];
-  bridge: Health['bridge'];
+  last_provider: string;
   uptime_secs: number;
 };
 
@@ -131,12 +145,22 @@ export const api = {
     request<{ tokens_in_est: number; tokens_out_est: number }>(
       `/cost${session ? `?session=${encodeURIComponent(session)}` : ''}`,
     ),
-  calibrate: () =>
-    request<{ ok: boolean; applied: string[] }>('/calibrate', {
+  providers: () => request<{ providers: Provider[]; file: string }>('/settings/providers'),
+  saveProviders: (providers: ProviderUpdate[]) =>
+    request<{ providers: Provider[]; file: string }>('/settings/providers', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: '{}',
+      body: JSON.stringify({ providers }),
     }),
+  testProvider: (id: string) =>
+    request<{ ok: boolean; models_available: number; model: string | null; error: string | null }>(
+      '/settings/providers/test',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id }),
+      },
+    ),
 };
 
 export type UiEvent = Record<string, unknown> & { type: string };
@@ -153,7 +177,7 @@ export function openEvents(onEvent: (e: UiEvent) => void, sessionId?: string): (
     }
   };
   es.onerror = () => {
-    /* EventSource retries on its own; the status strip shows bridge state */
+    /* EventSource retries on its own; the title bar shows runtime state */
   };
   return () => es.close();
 }

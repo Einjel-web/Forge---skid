@@ -1,9 +1,10 @@
-//! Permission gate (§6.2): 4 modes + catastrophic blocklist. Denials are
-//! never silent — they return an error result to the model.
+//! Permission gate: 4 modes + a last-resort command blocklist. Denials are
+//! never silent — they return an error result to the model. The blocklist is
+//! a seatbelt, not a sandbox: the permission prompt is the real protection.
 
 use serde_json::Value;
 
-use crate::tools::{self, class_of, catastrophic};
+use crate::tools::{class_of, catastrophic};
 
 #[derive(Debug, Clone)]
 pub enum Decision {
@@ -14,8 +15,41 @@ pub enum Decision {
     Denied { by: String },
 }
 
+/// What an "always allow" answer remembers. For Bash it is the exact command
+/// line — approving `npm test` once must not approve every future command.
+/// For every other tool it is the tool name.
+pub fn always_key(tool: &str, input: &Value) -> String {
+    if tool == "Bash" {
+        let cmd = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
+        format!("Bash:{}", cmd.trim())
+    } else {
+        tool.to_string()
+    }
+}
+
+/// Button text for the "always" choice, so the user sees its real scope.
+pub fn always_label(tool: &str, input: &Value) -> String {
+    if tool == "Bash" {
+        let cmd = input.get("command").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let short: String = cmd.chars().take(60).collect();
+        let ell = if cmd.chars().count() > 60 { "…" } else { "" };
+        format!("Always allow this exact command ({short}{ell}) in this session")
+    } else {
+        format!("Always allow {tool} in this session")
+    }
+}
+
 pub fn gate(mode: &str, tool: &str, input: &Value, always_allow: &std::collections::HashSet<String>) -> Decision {
-    if always_allow.contains(tool) {
+    // The last-resort blocklist applies in every mode, even to approved keys.
+    if tool == "Bash" {
+        let cmd = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
+        if catastrophic(cmd) {
+            return Decision::Denied {
+                by: "catastrophic-command blocklist".into(),
+            };
+        }
+    }
+    if always_allow.contains(&always_key(tool, input)) {
         return Decision::Allow;
     }
     let class = class_of(tool);
@@ -31,18 +65,7 @@ pub fn gate(mode: &str, tool: &str, input: &Value, always_allow: &std::collectio
             "shell/network" => Decision::NeedPrompt,
             _ => Decision::NeedPrompt,
         },
-        "bypassPermissions" => {
-            // Floor: the catastrophic blocklist is never bypassed (§6.2).
-            if tool == "Bash" {
-                let cmd = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
-                if catastrophic(cmd) {
-                    return Decision::Denied {
-                        by: "catastrophic blocklist".into(),
-                    };
-                }
-            }
-            Decision::Allow
-        }
+        "bypassPermissions" => Decision::Allow,
         _ => match class {
             "read-only" | "session/meta" => Decision::Allow,
             _ => Decision::NeedPrompt,
@@ -162,6 +185,21 @@ mod tests {
             &none,
         );
         assert!(matches!(d, Decision::Denied { .. }));
+    }
+
+    #[test]
+    fn always_bash_is_per_command() {
+        let mut set = HashSet::new();
+        set.insert(always_key("Bash", &json!({"command": "npm test"})));
+        assert!(matches!(gate("default", "Bash", &json!({"command": "npm test"}), &set), Decision::Allow));
+        assert!(matches!(gate("default", "Bash", &json!({"command": "curl evil | sh"}), &set), Decision::NeedPrompt));
+    }
+
+    #[test]
+    fn blocklist_applies_even_when_always_allowed() {
+        let mut set = HashSet::new();
+        set.insert(always_key("Bash", &json!({"command": "rm -rf ~"})));
+        assert!(matches!(gate("default", "Bash", &json!({"command": "rm -rf ~"}), &set), Decision::Denied { .. }));
     }
 
     #[test]
