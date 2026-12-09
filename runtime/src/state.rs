@@ -36,6 +36,8 @@ pub struct AppState {
     pub deps: Arc<EngineDeps>,
     pub global_events: broadcast::Sender<Value>,
     pub child_results: Mutex<HashMap<String, oneshot::Sender<String>>>,
+    /// Which planner served the last turn: "bridge" or "local:<base> (model)".
+    pub planner: RwLock<String>,
     pub started: u64,
     pub shutting_down: std::sync::atomic::AtomicBool,
     child_seq: std::sync::atomic::AtomicU64,
@@ -54,6 +56,7 @@ impl AppState {
         let (global_events, _) = broadcast::channel(256);
         let managed = !config.bridge_external;
         Self {
+            planner: RwLock::new("bridge".to_string()),
             bridge: RwLock::new(BridgeStatus {
                 managed,
                 url: format!("http://127.0.0.1:{}", config.bridge_port),

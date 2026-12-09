@@ -58,6 +58,7 @@ fn err(code: StatusCode, message: &str) -> Response {
 async fn health(St(state): St<Arc<AppState>>) -> Json<Value> {
     let bridge = state.bridge.read().await.clone();
     let sessions = state.sessions.read().await.len();
+    let planner = state.planner.read().await.clone();
     Json(json!({
         "status": if bridge.red { "degraded" } else { "ok" },
         "service": "forge-runtime",
@@ -65,6 +66,7 @@ async fn health(St(state): St<Arc<AppState>>) -> Json<Value> {
         "uptime_secs": crate::engine::session::now().saturating_sub(state.started),
         "sessions": sessions,
         "bridge": bridge,
+        "planner": planner,
         "workspace": state.config.workspace.display().to_string(),
     }))
 }

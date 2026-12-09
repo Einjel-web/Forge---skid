@@ -10,6 +10,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::engine::permissions::{self, Decision};
+use crate::engine::local::{self as local_planner, LocalPlanner};
 use crate::engine::provider::{self, Bridge, BridgeReply, ChatError, Parse};
 use crate::engine::session::{Msg, PendingPermission, SessionCell, Status};
 use crate::state::AppState;
@@ -42,6 +43,13 @@ fn wire_messages(msgs: &[Msg]) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+/// Which planner serves this turn: the LMArena bridge, or a detected local
+/// OpenAI-compatible server when the bridge is unavailable (v1.0.6).
+enum Planner {
+    Bridge,
+    Local(LocalPlanner),
 }
 
 pub async fn run_session(state: Arc<AppState>, cell: Arc<SessionCell>, deps: Arc<EngineDeps>) {
@@ -77,13 +85,37 @@ pub async fn run_session(state: Arc<AppState>, cell: Arc<SessionCell>, deps: Arc
 
         // The bridge must answer before we drive a turn. First launch can
         // take a while (the bridge materializes its browser bundle), so be
-        // patient instead of failing blind; if it never comes up, pause with
-        // the guardian's own reason + bridge.log tail (auto-resumed when the
-        // guardian sees the bridge healthy again).
-        if let Err(e) = wait_for_bridge(&state, &deps).await {
-            pause(&cell, &format!("bridge-down: {e}")).await;
-            return;
-        }
+        // patient instead of failing blind. When it never comes up, fall back
+        // to a detected LOCAL planner ("the local AI will do the local jobs");
+        // only when neither exists do we pause — with the guardian's own
+        // reason + bridge.log tail (auto-resumed when the bridge returns).
+        let planner = match wait_for_bridge(&state, &deps).await {
+            Ok(()) => {
+                *state.planner.write().await = "bridge".to_string();
+                Planner::Bridge
+            }
+            Err(e) => match local_planner::detect().await {
+                Some(lp) => {
+                    let label = format!("local:{} ({})", lp.base, lp.model);
+                    state.ring.push(
+                        "warn",
+                        "engine",
+                        format!("bridge unavailable ({e}) — local planner takes over: {label}"),
+                    );
+                    state.emit_global(json!({"type": "planner", "mode": "local", "base": lp.base, "model": lp.model}));
+                    *state.planner.write().await = label;
+                    Planner::Local(lp)
+                }
+                None => {
+                    pause(
+                        &cell,
+                        &format!("bridge-down: {e}\nno local planner detected either — install Ollama (or any OpenAI-compatible server) for offline turns, or fix the bridge"),
+                    )
+                    .await;
+                    return;
+                }
+            },
+        };
 
         // Compaction pass (§6.1): one bridge call, same throttle, before chat.
         {
@@ -91,7 +123,7 @@ pub async fn run_session(state: Arc<AppState>, cell: Arc<SessionCell>, deps: Arc
             let est = s.est_tokens() as usize;
             if est > COMPACT_THRESHOLD && s.messages.len() > KEEP_RECENT + 4 && turn.saturating_sub(last_compact_turn) > 3 {
                 drop(s);
-                match compact(&state, &cell, &deps).await {
+                match compact(&state, &cell, &deps, &planner).await {
                     Ok(()) => last_compact_turn = turn,
                     Err(ChatError::RateLimited { retry_after_secs }) => {
                         tokio::time::sleep(Duration::from_secs(retry_after_secs)).await;
@@ -116,9 +148,23 @@ pub async fn run_session(state: Arc<AppState>, cell: Arc<SessionCell>, deps: Arc
             )
         };
         let cell_emit = Arc::clone(&cell);
-        let chat_fut = deps.bridge.chat(&conversation, &wire, &workspace, "chat", repairs, |d| {
-            cell_emit.emit(json!({"type": "delta", "text": d}));
-        });
+        let chat_fut = async {
+            match &planner {
+                Planner::Bridge => deps
+                    .bridge
+                    .chat(&conversation, &wire, &workspace, "chat", repairs, |d| {
+                        cell_emit.emit(json!({"type": "delta", "text": d}));
+                    })
+                    .await,
+                Planner::Local(lp) => {
+                    let reply = lp.chat(&wire).await?;
+                    // No streaming from a local server — surface the whole
+                    // reply as one delta so the UI still shows the text.
+                    cell_emit.emit(json!({"type": "delta", "text": reply.text}));
+                    Ok(reply)
+                }
+            }
+        };
         let chat_res = tokio::select! {
             r = chat_fut => Some(r),
             _ = cell.wake.notified() => None,
@@ -470,7 +516,12 @@ async fn wait_permission(
 
 /// Compaction (§6.1): one bridge call; older messages collapse into a single
 /// summary message; recent turns are kept verbatim.
-async fn compact(state: &Arc<AppState>, cell: &Arc<SessionCell>, deps: &EngineDeps) -> Result<(), ChatError> {
+async fn compact(
+    state: &Arc<AppState>,
+    cell: &Arc<SessionCell>,
+    deps: &EngineDeps,
+    planner: &Planner,
+) -> Result<(), ChatError> {
     let (wire, workspace, conversation) = {
         let s = cell.data.read().await;
         (
@@ -480,12 +531,16 @@ async fn compact(state: &Arc<AppState>, cell: &Arc<SessionCell>, deps: &EngineDe
         )
     };
     let cell_emit = Arc::clone(cell);
-    let reply = deps
-        .bridge
-        .chat(&conversation, &wire, &workspace, "compaction", 0, |d| {
-            cell_emit.emit(json!({"type": "delta", "text": d}));
-        })
-        .await?;
+    let reply = match planner {
+        Planner::Bridge => {
+            deps.bridge
+                .chat(&conversation, &wire, &workspace, "compaction", 0, |d| {
+                    cell_emit.emit(json!({"type": "delta", "text": d}));
+                })
+                .await?
+        }
+        Planner::Local(lp) => lp.chat(&wire).await?,
+    };
     let summary = reply.text.trim();
     if summary.is_empty() {
         return Ok(());

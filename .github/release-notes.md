@@ -1,58 +1,40 @@
-# FORGE v1.0.5 — QA round: the bridge was healthy; the health check was broken
+# v1.0.6 — Chrome on a dedicated FORGE profile + local AI fallback
 
-**Your v1.0.4 log showed the bridge printing `serving http://127.0.0.1:20140`
-— and the runtime calling it dead. The bridge wasn't the failure. The
-runtime's HTTP client was. This release fixes the exact defect, locks it
-with tests, and adds the gate that would have caught it.**
+## Fixed (v1.0.5 field report: `bridge-error: Chrome profile is in use` / "wrong flag issue")
 
-## Root cause (proven from your log + the code)
+- **The bridge no longer touches your real Chrome profile.** It used to launch
+  Chrome with your own `User Data` folder — locked while Chrome runs (the
+  180s "profile is in use" failure) and refused by Chrome for remote debugging
+  ("DevTools remote debugging requires a non-default data directory" — the
+  stability/flag warning Chrome showed). It now uses a dedicated
+  `FORGE_DATA_DIR/chrome-profile`; **log into LMArena once** in the FORGE
+  window and the login persists there. `FORGE_BRIDGE_PROFILE` still overrides.
+- **Channel auto-fallback:** Chrome if installed → Microsoft Edge (ships with
+  Windows) → clear error with remediation; `FORGE_BRIDGE_CHANNEL` still overrides.
+- **Release gate:** the installer must actually open the browser on the
+  dedicated profile (`POST /calibrate` in CI) — profile/flag failures fail the
+  release build.
 
-```
-bridge.log: === forge-bridge: serving http://127.0.0.1:20140 (pid 2912)
-guardian:   health check failed: expected value at line 1 column 1
-```
+## Added — "the local AI will do the local jobs"
 
-1. The bridge's Node adapter **strips `Content-Length`** from responses, so
-   Node sends them with **`Transfer-Encoding: chunked`** — every response,
-   including `/health`.
-2. The runtime's async HTTP client said *"Content-Length responses only"* —
-   it read the **raw chunk framing** (`a3\r\n{json}…`) and tried to parse
-   that as JSON. A chunk size starting with `a–f` produces **exactly**
-   `expected value at line 1 column 1` — your log's message, byte for byte.
-3. The guardian therefore declared a **healthy bridge dead**, restarted it
-   three times, **killed it**, went red — and red never respawned. Permanent
-   bridge-down, caused entirely by the health check.
+- **Local planner fallback:** when the LMArena bridge is down, the engine turns
+  to a real local OpenAI-compatible server instead of pausing:
+  - auto-detects a running **Ollama** (127.0.0.1:11434), **LM Studio** (:1234)
+    or **llama.cpp** (:8080) — model ids come from the server's own listing;
+  - or point at any server: `FORGE_LOCAL_PLANNER_URL` +
+    `FORGE_LOCAL_PLANNER_MODEL`;
+  - replies use the same 14-tool fence grammar the bridge parses;
+  - the Title bar shows an amber **local AI** chip while the fallback is in
+    use; `/health` reports `planner`;
+  - only when neither bridge nor local server exists does FORGE pause — and
+    then it says exactly what to install (auto-resumes when the bridge
+    returns).
+- Selftests 51 → 58 (profile never defaults to your real Chrome dir, explicit
+  override wins, channel matrix).
 
-**Why CI stayed green:** the release gate used PowerShell's
-`Invoke-RestMethod`, which decodes chunked natively — so "endpoint answers"
-passed while **the runtime's own client could not read it**. Two different
-clients, two different verdicts, no gate comparing them. That is the QA gap.
+## Upgrade
 
-## The fixes
-
-| Layer | Fix |
-|---|---|
-| Runtime HTTP | `request()` now **decodes chunked responses**; `sse()` streams through a **live chunked decoder** so chat events can never be corrupted by chunk framing either (same latent bug — chat had never been exercised end-to-end in CI) |
-| Decoder | Byte-accurate `decode_chunked` (multi-chunk, extensions, UTF-8 boundaries, truncation tolerance) |
-| Diagnosis | A non-JSON health body now reports **the first 160 characters of the body** in the pause reason — a failure like this diagnoses itself instantly |
-| Self-heal | **Red is no longer a dead end**: every 60s one probe respawn; red clears only when health genuinely passes (visible until then) |
-| Tests | 6 new deterministic tests: chunked decode (incl. the exact hex-size case), live chunked `/get`, live chunked **SSE** event framing — run on Linux + Windows CI |
-| QA gates | Release now asserts (a) bridge `/health` **is the JSON contract** (`service == forge-bridge`), and (b) **the runtime's own Rust client** reports `bridge.healthy == true` on the installed app — the exact field-failure path, gated |
-
-## On your machine
-
-Install `FORGE-Setup-v1.0.5.exe`. Expected: bridge chip goes `starting → ok`
-within a few seconds, the engine's wait passes immediately, your task runs.
-If anything fails, the pause reason now contains the guardian status **and**
-the relevant body/log — send it verbatim; there is nothing left to infer.
-
-## Note on "local AI does the local jobs"
-
-FORGE already is that split: LMArena plans, this machine executes — every
-tool call, edit and approval runs locally, visible and logged. A
-fully-local planner (no LMArena) would be a different product mode; it is
-not simulated or faked here. The bridge path above is fixed for real.
-
-### SHA-256
-
-See `SHA256SUMS.txt` on this release. PowerShell: `Get-FileHash <file> -Algorithm SHA256`.
+Close FORGE and any leftover FORGE automation Chrome window, install v1.0.6,
+start a task, log into LMArena once in the window that opens. If you run a
+local Ollama/LM Studio/llama.cpp server, it is picked up automatically when
+the bridge is unavailable. Files: `FORGE-Setup-v1.0.6.exe` + `SHA256SUMS.txt`.

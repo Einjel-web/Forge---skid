@@ -1,5 +1,6 @@
 //! Engine (§6): turn loop, session log, permissions, provider.
 
+pub mod local;
 pub mod permissions;
 pub mod provider;
 pub mod session;

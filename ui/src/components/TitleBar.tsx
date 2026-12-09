@@ -44,6 +44,14 @@ export default function TitleBar() {
       <div className="flex items-center gap-3 text-[11px] text-zinc-500">
         <span className="font-semibold tracking-wide text-zinc-300">FORGE</span>
         <span className="hidden sm:inline">plans in your LMArena account · acts on this machine</span>
+        {health?.planner?.startsWith('local') && (
+          <span
+            className="rounded px-1.5 py-0.5 bg-amber-500/10 text-amber-400"
+            title="LMArena bridge unavailable — a local AI planner is serving turns"
+          >
+            local AI
+          </span>
+        )}
         <RuntimeChip />
         {bridge && (
           <span

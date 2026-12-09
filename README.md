@@ -32,7 +32,7 @@ requires a reinstall.** Every failure produces an observable state and a recover
 
 ## Status
 
-**v1.0.5 — the full desktop app; QA-correct bridge health end to end**
+**v1.0.6 — the full desktop app; QA-correct bridge health end to end**
 (the runtime's HTTP client now decodes chunked responses — the exact defect
 that made a healthy bridge look dead — plus streaming SSE decoding, tests
 that lock both, red-state self-heal, and a release gate that requires the
@@ -56,8 +56,8 @@ exist until the first green run on your machine.
 Every `v*` tag builds the **whole app** on CI (gates → bridge SEA → runtime
 release build → Tauri NSIS → smoke of `/health` + `/ui` + doctor → package):
 
-- **Download:** https://github.com/Einjel-web/Forge---skid/releases/tag/v1.0.5
-- `FORGE-Setup-v1.0.5.exe` — **the only thing to download**: runtime, bridge,
+- **Download:** https://github.com/Einjel-web/Forge---skid/releases/tag/v1.0.6
+- `FORGE-Setup-v1.0.6.exe` — **the only thing to download**: runtime, bridge,
   and UI are all inside; it installs one app (no extra exes to figure out)
 - `SHA256SUMS.txt` — verify what you downloaded
 

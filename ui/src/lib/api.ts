@@ -50,6 +50,8 @@ export type Health = {
   version: string;
   uptime_secs: number;
   sessions: number;
+  /** "bridge" (default) or "local:<base> (model)" when the local AI took over. */
+  planner?: string;
   bridge: {
     managed: boolean;
     url: string;
