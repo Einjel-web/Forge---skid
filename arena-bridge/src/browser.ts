@@ -1,8 +1,11 @@
 /**
  * Browser lifecycle (§4.2) and the page probes M0 needs.
  *
- * One persistent context built on the user's real Chrome profile (channel:'chrome'),
- * one page, reused across requests. Resource-only flags (§8.5) — nothing here
+ * One persistent context on a DEDICATED FORGE profile (never the user's real
+ * Chrome profile — v1.0.5 field failure: the default profile is locked while
+ * Chrome runs and Chrome refuses DevTools on it), one page, reused across
+ * requests. First run: log into LMArena once inside this window; the login
+ * persists in the FORGE profile. Resource-only flags (§8.5) — nothing here
  * touches navigator properties or page fingerprinting; detection is LMArena's
  * business and is disclosed, not engineered around (§0.4).
  */
@@ -53,22 +56,63 @@ export function defaultChromeProfileDir(): string {
   }
 }
 
+/**
+ * Dedicated FORGE automation profile. NEVER the user's real Chrome profile:
+ * that directory is locked while Chrome runs ("profile is in use") and Chrome
+ * refuses remote debugging on the default profile ("DevTools remote debugging
+ * requires a non-default data directory") — both seen in the v1.0.5 field log.
+ */
 export function resolveProfileDir(): string {
-  return process.env.FORGE_BRIDGE_PROFILE?.trim() || defaultChromeProfileDir();
+  const explicit = process.env.FORGE_BRIDGE_PROFILE?.trim();
+  if (explicit) return explicit;
+  const data = process.env.FORGE_DATA_DIR?.trim();
+  const base = data && data.length > 0 ? data : join(homedir(), '.forge');
+  return join(base, 'chrome-profile');
+}
+
+/** Pure channel choice — unit-tested; never reads env itself. */
+export function pickChannel(explicit: string | null, hasChrome: boolean, hasEdge: boolean): string {
+  if (explicit && explicit.length > 0) return explicit;
+  if (hasChrome) return 'chrome';
+  if (hasEdge) return 'msedge';
+  return 'chrome'; // launch error carries the remediation
+}
+
+function edgePresence(): boolean {
+  const plat = platform();
+  if (plat === 'win32') {
+    const roots = [
+      process.env['PROGRAMFILES'] ?? '',
+      process.env['PROGRAMFILES(X86)'] ?? '',
+      process.env['LOCALAPPDATA'] ?? '',
+    ].filter(Boolean);
+    for (const r of roots) {
+      if (existsSync(join(r, 'Microsoft', 'Edge', 'Application', 'msedge.exe'))) return true;
+    }
+    return false;
+  }
+  if (plat === 'darwin') {
+    return existsSync('/Applications/Microsoft Edge.app/Contents/Microsoft Edge');
+  }
+  return existsSync('/usr/bin/microsoft-edge') || existsSync('/usr/bin/microsoft-edge-stable');
 }
 
 function channel(): string {
-  return process.env.FORGE_BRIDGE_CHANNEL?.trim() || 'chrome';
+  return pickChannel(
+    process.env.FORGE_BRIDGE_CHANNEL?.trim() ?? null,
+    probeChromePath() !== null,
+    edgePresence(),
+  );
 }
 
 /**
  * Is a Chrome-family executable present on this machine? Pure filesystem /
  * PATH probe — never launches anything, so diagnostics stay cheap (§9).
  */
-export function probeChromePresence(): { discovered: boolean; path: string | null; channel: string } {
+function probeChromePath(): string | null {
   const explicit = process.env.FORGE_CHROME_PATH?.trim();
   if (explicit && existsSync(explicit)) {
-    return { discovered: true, path: explicit, channel: channel() };
+    return explicit;
   }
   const plat = platform();
   const candidates: string[] = [];
@@ -96,9 +140,14 @@ export function probeChromePresence(): { discovered: boolean; path: string | nul
     );
   }
   for (const c of candidates) {
-    if (existsSync(c)) return { discovered: true, path: c, channel: channel() };
+    if (existsSync(c)) return c;
   }
-  return { discovered: false, path: null, channel: channel() };
+  return null;
+}
+
+export function probeChromePresence(): { discovered: boolean; path: string | null; channel: string } {
+  const path = probeChromePath();
+  return { discovered: path !== null, path, channel: channel() };
 }
 
 // ---------------------------------------------------------------------------
@@ -120,9 +169,8 @@ export async function launchBridgeBrowser(): Promise<BridgeBrowser> {
   const lock = join(profileDir, 'SingletonLock');
   if (platform() !== 'win32' && existsSync(lock)) {
     console.warn(
-      `browser: a Chrome profile lock exists at ${lock}. If Chrome is currently ` +
-        `running with this profile, launch will fail — close it, or set ` +
-        `FORGE_BRIDGE_PROFILE to a dedicated directory.`,
+      `browser: a Chrome profile lock exists at ${lock}. If another FORGE ` +
+        `automation window is still open, close it — launch would otherwise fail.`,
     );
   }
 
@@ -145,12 +193,12 @@ export async function launchBridgeBrowser(): Promise<BridgeBrowser> {
     if (/profile|in use|singleton|lock|already running/i.test(m)) {
       throw new BridgeLaunchError(
         `Chrome profile is in use: ${m}`,
-        `Close the Chrome window using ${profileDir}, or set FORGE_BRIDGE_PROFILE to a dedicated directory and log in once there.`,
+        `Close any leftover FORGE automation Chrome window (profile: ${profileDir}) and retry — first run asks you to log into LMArena once in this window.`,
       );
     }
     throw new BridgeLaunchError(
       `Failed to launch Chrome: ${m}`,
-      'Confirm Chrome is installed and the profile directory is writable, then re-run.',
+      'Confirm Chrome or Edge is installed and the FORGE profile directory is writable, then retry the task.',
     );
   }
 

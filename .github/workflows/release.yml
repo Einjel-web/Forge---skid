@@ -112,6 +112,9 @@ jobs:
           # NO FORGE_BRIDGE_EXTERNAL: exercise the user's real boot path —
           # the runtime must answer /health immediately even while it spawns
           # and supervises the managed bridge (bind-first contract).
+          # Headless for the gate only (set BEFORE the runtime spawns so the
+          # bridge inherits it); real machines run headed.
+          $env:FORGE_HEADLESS = '1'
           $env:FORGE_WORKSPACE = Join-Path $PWD 'smoke-ws'
           $env:FORGE_UI_DIR = $uiDir
           $env:FORGE_DATA_DIR = Join-Path $PWD 'smoke-data'
@@ -174,6 +177,27 @@ jobs:
             Die "runtime's Rust health client never saw the bridge healthy (the v1.0.4 field bug). runtime health: $rjson | bridge.log: $blog"
           }
           Write-Host 'rust-client bridge verdict: healthy — the exact field failure path passes'
+
+          # Browser-launch gate (v1.0.6): the bridge must open Chrome/Edge on
+          # the DEDICATED FORGE profile — never the user's real profile (the
+          # v1.0.5 'profile is in use' + DevTools-flag failures).
+          try {
+            $resp = Invoke-WebRequest -Uri 'http://127.0.0.1:20140/calibrate' -Method POST -ContentType 'application/json' -Body '{}' -UseBasicParsing -TimeoutSec 300
+            $cal = $resp.Content
+          } catch {
+            $cal = ''
+            if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $cal = $_.ErrorDetails.Message }
+            if (-not $cal) { $cal = $_.Exception.Message }
+          }
+          if ($cal -match 'profile is in use|Failed to launch Chrome|Timeout 180000ms exceeded|DevTools remote debugging|executable.*not found') {
+            Die "browser launch gate failed: $cal"
+          }
+          if ($cal -notmatch 'not-logged-in|calibrate-failed|"applied"|"ok"\s*:\s*true') {
+            Die "browser launch gate: unexpected response: $cal"
+          }
+          $prof = Join-Path $env:FORGE_DATA_DIR 'chrome-profile'
+          if (-not (Test-Path $prof)) { Die "dedicated FORGE profile dir was not created: $prof" }
+          Write-Host "browser launch gate: opened on dedicated profile ($prof)" 
 
           $doc = Invoke-RestMethod -Uri 'http://127.0.0.1:20141/doctor' -TimeoutSec 15
           Write-Host "doctor: $($doc.status) (failed: $($doc.failed))"

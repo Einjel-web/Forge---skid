@@ -19,7 +19,7 @@ import {
   snapshotToCanonical,
   type Fingerprint,
 } from '../src/fingerprint';
-import { interpretComposerProbe } from '../src/browser';
+import { defaultChromeProfileDir, interpretComposerProbe, pickChannel, resolveProfileDir } from '../src/browser';
 import { selectorsPath } from '../src/paths';
 import {
   ABSENCE_OK,
@@ -248,6 +248,30 @@ export async function runSelftest(): Promise<number> {
   await blocker;
   check('a waiting job runs after release', (await after) === 'behind');
   check('queue drains to zero', q.pending === 0);
+
+  // ------------------------------------------- browser profile & channel (v1.0.6)
+  // The v1.0.5 field failure: the bridge launched Chrome on the USER'S real
+  // profile — locked while Chrome runs, and DevTools is refused on it.
+  {
+    const savedProfile = process.env.FORGE_BRIDGE_PROFILE;
+    const savedData = process.env.FORGE_DATA_DIR;
+    delete process.env.FORGE_BRIDGE_PROFILE;
+    process.env.FORGE_DATA_DIR = join(tmpdir(), 'forge-selftest-data');
+    const p = resolveProfileDir();
+    check('profile defaults under FORGE data dir', p.endsWith('chrome-profile'));
+    check('profile is never the real Chrome dir', p !== defaultChromeProfileDir());
+    process.env.FORGE_BRIDGE_PROFILE = join(tmpdir(), 'explicit-profile');
+    check('explicit FORGE_BRIDGE_PROFILE wins', resolveProfileDir() === join(tmpdir(), 'explicit-profile'));
+    if (savedProfile === undefined) delete process.env.FORGE_BRIDGE_PROFILE;
+    else process.env.FORGE_BRIDGE_PROFILE = savedProfile;
+    if (savedData === undefined) delete process.env.FORGE_DATA_DIR;
+    else process.env.FORGE_DATA_DIR = savedData;
+
+    check('channel: explicit wins', pickChannel('msedge', true, true) === 'msedge');
+    check('channel: chrome preferred when present', pickChannel(null, true, false) === 'chrome');
+    check('channel: edge fallback when no chrome', pickChannel(null, false, true) === 'msedge');
+    check('channel: chrome default when nothing found', pickChannel(null, false, false) === 'chrome');
+  }
 
   // ------------------------------------------------------------------ summary
   console.log(`\nselftest: ${passed} passed, ${failed} failed`);
