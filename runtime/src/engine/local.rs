@@ -129,7 +129,7 @@ pub async fn detect() -> Option<LocalPlanner> {
 
 async fn probe(url: &str) -> Result<Value, String> {
     let fut = async {
-        let (status, body) = http::get(url).await?;
+        let (status, body) = http::get(url).await.map_err(|e| format!("{e}"))?;
         if status != 200 {
             return Err(format!("HTTP {status} from {url}"));
         }
