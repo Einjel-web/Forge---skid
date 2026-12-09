@@ -33,9 +33,9 @@ pub struct LocalPlanner {
     pub model: String,
 }
 
-/// Complete ```tool fences: (match_start, body_start, match_end).
+/// Complete ```tool fences: (match_start, body_start, body_end, match_end).
 /// Mirrors `/```tool[ \t]*\r?\n([\s\S]*?)```/g` (fresh scan, no state).
-fn fence_matches(text: &str) -> Vec<(usize, usize, usize)> {
+fn fence_matches(text: &str) -> Vec<(usize, usize, usize, usize)> {
     let mut out = Vec::new();
     let bytes = text.as_bytes();
     let mut from = 0usize;
@@ -58,7 +58,7 @@ fn fence_matches(text: &str) -> Vec<(usize, usize, usize)> {
             continue; // unclosed fence is not a fence
         };
         let match_end = body_start + close_rel + 3;
-        out.push((tag, body_start, body_start + close_rel));
+        out.push((tag, body_start, body_start + close_rel, match_end));
         from = match_end;
     }
     out
@@ -93,7 +93,7 @@ pub fn parse_reply(text: &str) -> Parse {
     // remainder to be empty (after trim).
     let mut outside = String::new();
     let mut cursor = 0usize;
-    for (tag, _, match_end) in &fences {
+    for (tag, _, _, match_end) in &fences {
         outside.push_str(&text[cursor..*tag]);
         cursor = *match_end;
     }
@@ -103,7 +103,7 @@ pub fn parse_reply(text: &str) -> Parse {
             reason: "prose outside the tool fence — the fence must be the entire reply".to_string(),
         };
     }
-    let (_, body_start, body_end) = fences[0];
+    let (_, body_start, body_end, _) = fences[0];
     let body = text[body_start..body_end].trim();
     let parsed: Value = match serde_json::from_str(body) {
         Ok(v) => v,
