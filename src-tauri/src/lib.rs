@@ -10,7 +10,7 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -77,28 +77,54 @@ fn no_console(cmd: &mut Command) {
 
 /// Locate the packaged runtime: `resources/app/` (v1.0.1 layout), then the
 /// flat legacy layout, then beside the current exe (dev builds).
-fn runtime_exe(res: &PathBuf) -> Result<PathBuf, String> {
+/// Depth-limited BFS for a file/dir name — the install layout must not be
+/// allowed to silently break the app (v1.0.x: resources moved between
+/// releases; every plausible tree is searched instead of guessed).
+fn find_named(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
+    if depth == 0 {
+        return None;
+    }
+    let direct = dir.join(name);
+    if direct.exists() {
+        return Some(direct);
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if let Some(found) = find_named(&p, name, depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn layout_roots(res: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![res.to_path_buf()];
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(dir) = cur.parent() {
+            roots.push(dir.to_path_buf());
+        }
+    }
+    roots
+}
+
+fn runtime_exe(res: &Path) -> Result<PathBuf, String> {
     let exe_name = if cfg!(windows) {
         "forge-runtime.exe"
     } else {
         "forge-runtime"
     };
-    let candidates = [
-        res.join("app").join(exe_name),
-        res.join(exe_name),
-        std::env::current_exe()
-            .map(|p| p.with_file_name(exe_name))
-            .unwrap_or_default(),
-    ];
-    candidates
-        .into_iter()
-        .find(|p| p.exists())
-        .ok_or_else(|| {
-            format!(
-                "forge-runtime not found (looked in {}); the install is incomplete — reinstall FORGE",
-                res.join("app").join(exe_name).display()
-            )
-        })
+    for root in layout_roots(res) {
+        if let Some(found) = find_named(&root, exe_name, 3) {
+            return Ok(found);
+        }
+    }
+    Err(format!(
+        "forge-runtime not found under {} — the install is incomplete; reinstall FORGE",
+        res.display()
+    ))
 }
 
 /// Poll /health until the runtime answers — the window must not paint first.
@@ -163,13 +189,23 @@ fn spawn_runtime(app: &tauri::AppHandle, state: &RuntimeState) -> Result<(), Str
         .stderr(Stdio::from(log_err));
     no_console(&mut cmd);
 
-    // Packaged UI sits at resources/ui (v1.0.1 layout); dev builds fall back
-    // to the runtime's own repo-relative discovery.
-    for candidate in ["ui", "ui-dist"] {
-        let p = res.join(candidate);
-        if p.join("index.html").exists() {
-            cmd.env("FORGE_UI_DIR", &p);
-            break;
+    // Packaged UI: layout-proof BFS (ui/ or ui-dist/ containing index.html)
+    // from the resource dir and from this exe's folder. Never override an
+    // explicit FORGE_UI_DIR (first-run calibration / tests rely on it).
+    if std::env::var_os("FORGE_UI_DIR").is_none() {
+        let mut found_ui: Option<PathBuf> = None;
+        'search: for root in layout_roots(&res) {
+            for name in ["ui", "ui-dist"] {
+                if let Some(p) = find_named(&root, name, 3) {
+                    if p.join("index.html").exists() {
+                        found_ui = Some(p);
+                        break 'search;
+                    }
+                }
+            }
+        }
+        if let Some(ui) = found_ui {
+            cmd.env("FORGE_UI_DIR", &ui);
         }
     }
 
@@ -232,11 +268,23 @@ fn show_startup_error(app: &tauri::AppHandle, state: &RuntimeState, title: &str,
         .and_then(|g| g.clone())
         .unwrap_or_else(|| data_dir().join("runtime.log").display().to_string());
     let html = error_page_html(title, detail, &log);
-    let url = format!("data:text/html;charset=utf-8,{}", percent_encode(&html));
+    let Some(win) = app.get_webview_window("main") else {
+        // Window not created yet — the App::run Ready safety net shows this
+        // same page as soon as it exists; nothing is dropped silently.
+        return;
+    };
+    let payload = percent_encode(&html);
+    let url = format!("data:text/html;charset=utf-8,{payload}");
+    let mut shown = false;
     if let Ok(parsed) = tauri::Url::parse(&url) {
-        if let Some(win) = app.get_webview_window("main") {
-            let _ = win.navigate(parsed);
-        }
+        shown = win.navigate(parsed).is_ok();
+    }
+    if !shown {
+        // Host-level navigate refused (some WebView2 builds reject data:):
+        // inject the page directly — the diagnostic must always be visible.
+        let _ = win.eval(&format!(
+            "document.open();document.write(decodeURIComponent('{payload}'));document.close();"
+        ));
     }
 }
 
@@ -333,6 +381,16 @@ pub fn run() {
                 match wait_for_health(RUNTIME_PORT, HEALTH_TIMEOUT) {
                     Ok(()) => {
                         *state.health_ok.lock().unwrap() = true;
+                        // The window may have tried to load before the runtime
+                        // was up (dead page) — navigate NOW, and with the
+                        // trailing slash so relative assets resolve under /ui/.
+                        if let Some(win) = handle.get_webview_window("main") {
+                            if let Ok(u) =
+                                tauri::Url::parse(&format!("http://127.0.0.1:{RUNTIME_PORT}/ui/"))
+                            {
+                                let _ = win.navigate(u);
+                            }
+                        }
                     }
                     Err(e) => {
                         *state.startup_error.lock().unwrap() = Some(e.clone());

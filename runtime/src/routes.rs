@@ -10,7 +10,7 @@ use axum::{
     http::{header, StatusCode, Uri},
     response::{
         sse::{Event, KeepAlive, Sse},
-        IntoResponse, Response,
+        IntoResponse, Redirect, Response,
     },
     routing::{get, post},
     Router,
@@ -40,10 +40,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/doctor", get(doctor))
         .route("/cost", get(cost))
         .route("/calibrate", post(calibrate))
-        .route("/ui", get(ui_root))
+        .route("/ui", get(ui_redirect))
         .route("/ui/", get(ui_root))
         .route("/ui/{*path}", get(ui_file))
-        .fallback(ui_root)
+        .fallback(spa_fallback)
         .with_state(state)
 }
 
@@ -474,6 +474,45 @@ async fn calibrate(St(state): St<Arc<AppState>>, Json(body): Json<Value>) -> Res
 // ---------------------------------------------------------------------------
 
 async fn ui_root(St(state): St<Arc<AppState>>) -> Response {
+    serve_ui(&state.config.ui_dir, "")
+}
+
+/// `/ui` (no trailing slash) MUST redirect: the bundle uses relative asset
+/// URLs (vite `base: './'`), and from `/ui` they would resolve to the server
+/// root — the browser then gets HTML for JS (module MIME block) and renders
+/// a black window (the v1.0.0/v1.0.1 field failure).
+async fn ui_redirect() -> Redirect {
+    Redirect::permanent("/ui/")
+}
+
+/// SPA fallback — but never for asset-looking paths: serving `index.html`
+/// (text/html) for a .js/.css request is exactly how a page dies silently.
+async fn spa_fallback(St(state): St<Arc<AppState>>, uri: Uri) -> Response {
+    let path = uri.path();
+    if let Some(dot) = path.rfind('.') {
+        let ext = path[dot + 1..].to_ascii_lowercase();
+        if matches!(
+            ext.as_str(),
+            "js" | "mjs"
+                | "cjs"
+                | "css"
+                | "map"
+                | "svg"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+                | "gif"
+                | "woff"
+                | "woff2"
+                | "ico"
+                | "json"
+                | "txt"
+                | "wasm"
+        ) {
+            return err(StatusCode::NOT_FOUND, "asset not found");
+        }
+    }
     serve_ui(&state.config.ui_dir, "")
 }
 

@@ -1,6 +1,6 @@
 {
   "name": "arena-bridge",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "type": "module",
   "description": "Playwright bridge into lmarena.ai \u2014 text-in/text-out planner for FORGE.",

@@ -1,35 +1,45 @@
-# FORGE v1.0.1 — launch reliability & one-artifact release
+# FORGE v1.0.2 — the black window, root-caused and gated shut
 
-**The v1.0.0 window showed a dead connection (`ERR_CONNECTION_REFUSED`) with no explanation. v1.0.1 fixes the launch path so the app either comes up healthy or tells you exactly why, in the window itself.**
+**v1.0.1 still opened a black, silent window. This release names the exact defect, fixes it on both sides, and adds an installation-level gate that reproduces your screen on CI — so this class of failure cannot ship again.**
 
-## What went wrong in v1.0.0
+## What actually happened (root cause, proven in code)
 
-- The window navigated to `127.0.0.1:20141` immediately — before the runtime was ready — so the embedded browser showed a hard connection-refused page that could never recover.
-- Spawn/crash errors were written to hidden stderr: zero feedback, ever.
-- A console subprocess appeared with no output (useless, confusing).
-- Nothing guaranteed the runtime binaries were actually present next to the installed app.
+The UI bundle is built with **relative** asset URLs (`base: './'`), and the window opened `http://127.0.0.1:20141/ui` **without a trailing slash**. Per URL-resolution rules, `./assets/index-*.js` then resolves to the **server root** (`/assets/…`), not `/ui/assets/…`. The runtime's SPA fallback answered those requests with `index.html` (`text/html`), and browsers **refuse to execute module scripts with the wrong MIME type** — so:
 
-## What v1.0.1 does
+- the HTML painted (dark canvas via `<meta color-scheme dark>`) → **black window**,
+- React never mounted → **no UI, no error, no log line** — silence.
 
-- **Health-gated startup**: the app spawns the runtime, waits (up to 12s) for a real `/health` answer, and only then loads the UI. No more racing the runtime.
-- **Visible failure, in the window**: if the runtime can't start, you get a diagnostic page with the exact reason, the data-directory path, and `runtime.log`'s location — plus the same detail in Settings → Runtime.
-- **`runtime.log`**: every spawn attempt, exit code, and error is written to `runtime.log` in the FORGE data folder (title bar → Settings → *Open logs folder*).
-- **Live status chips**: the title bar now shows `runtime ok · pid N` / `runtime starting…` / `runtime <error>` next to the bridge chip — nothing is silent.
-- **No stray consoles**: every child process (runtime, bridge, tool commands, taskkill) is spawned with `CREATE_NO_WINDOW`.
-- **Self-contained binaries**: release builds use the static CRT — a missing Visual C++ redistributable can no longer silently kill the runtime.
-- **One artifact**: the release contains exactly one installer — `FORGE-Setup-<version>.exe` (runtime + bridge + UI inside) plus `SHA256SUMS.txt`. No more portable-zip/standalone-exe confusion.
+## The fix (all layers)
 
-## If it still fails to start
+| Layer | Change |
+|---|---|
+| Window | opens `http://127.0.0.1:20141/ui/` (correct base) and **re-navigates after `/health` passes** |
+| Runtime | `/ui` now **308-redirects to `/ui/`**; the SPA fallback **404s asset paths** — HTML is never served as JavaScript again |
+| UI | inline **watchdog script** in `index.html`: any load failure, JS crash, or "React didn't mount in 5s" paints a red on-page diagnostic with the log path — a black window is now impossible |
+| App shell | layout-proof **BFS discovery** of `forge-runtime.exe` and the UI bundle (works in any install layout); the startup error page is also **injected via `eval`** if the data-URL navigation is refused |
+| Cosmetic | window background pinned to the app color — no white/black flash frames |
 
-The window itself will show the reason and the log path. Send:
+## The new gate: your exact scenario, on every release
 
-1. The text from the diagnostic page, and
-2. `%LOCALAPPDATA%\.forge\runtime.log`
+The release pipeline now **silently installs the real setup exe** on the Windows runner and runs every check **against the installed files**:
+
+1. install root contains **exactly one app exe** (the "why so many exe" rule, enforced);
+2. installed bridge exe runs (static-CRT proof);
+3. installed runtime answers `/health` + `/doctor`;
+4. `GET /ui/` HTML, **every referenced asset** fetched with correct `Content-Type`;
+5. `/ui` redirects (308); root-level asset paths **404 instead of returning HTML**;
+6. **headless Edge renders the live app** and the DOM must contain the landing screen (`Start a task`) with the watchdog silent — i.e., React actually mounted, exactly what failed on your machine.
+
+Any red → no release.
+
+## If anything ever goes wrong again
+
+The window shows a red diagnostic (never black): the reason, the failing URL, and `runtime.log` at `%LOCALAPPDATA%\.forge\runtime.log`. Send both.
 
 ## Upgrade
 
-Uninstall v1.0.0 (optional) → run `FORGE-Setup-v1.0.1.exe` → launch from the Start menu / desktop shortcut.
+Download `FORGE-Setup-v1.0.2.exe` (the only file you need), install, launch.
 
 ### SHA-256
 
-Checksums ship in `SHA256SUMS.txt` on this release. Verify with `Get-FileHash <file> -Algorithm SHA256` (PowerShell) or `sha256sum` (Git Bash).
+See `SHA256SUMS.txt` on this release. PowerShell: `Get-FileHash <file> -Algorithm SHA256`.

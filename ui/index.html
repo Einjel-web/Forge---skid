@@ -5,6 +5,58 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="dark" />
     <title>FORGE</title>
+    <script>
+      // v1.0.2 watchdog — a black/blank FORGE window must be impossible.
+      // Inline (not a module): runs even when the JS bundle fails to load,
+      // and turns EVERY failure mode into visible red text on the page.
+      (function () {
+        function show(msg) {
+          try {
+            if (document.getElementById('forge-watchdog')) return;
+            var d = document.createElement('div');
+            d.id = 'forge-watchdog';
+            d.setAttribute(
+              'style',
+              'position:fixed;inset:0;background:#09090b;color:#fca5a5;' +
+                'font-family:Segoe UI,system-ui,sans-serif;font-size:14px;line-height:1.6;' +
+                'padding:48px;white-space:pre-wrap;z-index:2147483647;overflow:auto',
+            );
+            d.textContent =
+              'FORGE UI failed to start\n\n' +
+              msg +
+              '\n\nSend both:\n1. This message\n2. %LOCALAPPDATA%\\.forge\\runtime.log';
+            (document.body || document.documentElement).appendChild(d);
+          } catch (e) {
+            /* nothing left to do — but never fail silently above */
+          }
+        }
+        window.addEventListener(
+          'error',
+          function (e) {
+            var t = e.target;
+            if (t && t !== window && (t.tagName === 'SCRIPT' || t.tagName === 'LINK')) {
+              show('Failed to load: ' + (t.src || t.href));
+            } else if (e.error) {
+              show(String((e.error && e.error.stack) || e.message));
+            }
+          },
+          true,
+        );
+        window.addEventListener('unhandledrejection', function (e) {
+          show(String((e.reason && e.reason.stack) || e.reason));
+        });
+        setTimeout(function () {
+          var r = document.getElementById('root');
+          if (!r || r.childElementCount === 0) {
+            show(
+              'React did not mount within 5s (document readyState=' +
+                document.readyState +
+                '). The UI bundle failed to load or crashed before rendering.',
+            );
+          }
+        }, 5000);
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

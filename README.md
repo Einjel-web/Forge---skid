@@ -32,9 +32,10 @@ requires a reinstall.** Every failure produces an observable state and a recover
 
 ## Status
 
-**v1.0.1 — the full desktop app with a launch path that cannot fail silently**
-(v1.0.0 shipped the whole system; v1.0.1 fixes its launch: health-gated startup,
-in-window diagnostics, `runtime.log`, live status chips, one installer).
+**v1.0.2 — the full desktop app; the black-window defect is root-caused,
+fixed on every layer, and gated by an install-level CI test** (silent install →
+health/doctor/asset-MIME checks → headless-Edge render proof — a release cannot
+ship unless the installed app visibly renders).
 
 | Milestone | State |
 |---|---|
@@ -54,15 +55,15 @@ exist until the first green run on your machine.
 Every `v*` tag builds the **whole app** on CI (gates → bridge SEA → runtime
 release build → Tauri NSIS → smoke of `/health` + `/ui` + doctor → package):
 
-- **Download:** https://github.com/Einjel-web/Forge---skid/releases/tag/v1.0.1
-- `FORGE-Setup-v1.0.1.exe` — **the only thing to download**: runtime, bridge,
+- **Download:** https://github.com/Einjel-web/Forge---skid/releases/tag/v1.0.2
+- `FORGE-Setup-v1.0.2.exe` — **the only thing to download**: runtime, bridge,
   and UI are all inside; it installs one app (no extra exes to figure out)
 - `SHA256SUMS.txt` — verify what you downloaded
 
-v1.0.1 launch behavior: the app waits for the runtime's `/health` before
-loading the UI; if anything fails you get a diagnostic page with the reason
-and the `runtime.log` path (Settings → *Open logs folder*), and the title bar
-always shows live `runtime` + `bridge` status chips — nothing fails silently.
+Launch behavior: health-gated startup (the window never races the runtime);
+correct `/ui/` asset base; every failure paints a red on-page diagnostic with
+the reason and the `runtime.log` path — a black or silent window is not
+possible. The title bar shows live `runtime` + `bridge` status chips.
 
 First run of the app: log into LMArena in the Chrome window FORGE opens →
 Settings → **Calibrate selectors** → New task. `forge doctor` (or Settings →
